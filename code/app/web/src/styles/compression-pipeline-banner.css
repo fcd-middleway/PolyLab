@@ -582,3 +582,29 @@
     font-size: 11px;
     color: var(--text-secondary);
 }
+
+.example-open {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: left;
+}
+
+.example-open span:last-child {
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+/* Narrow windows, such as a preview pane */
+.player-row {
+    flex-wrap: wrap;
+}
+
+.player-track {
+    flex-basis: 200px;
+}
+
+.pipeline-actions {
+    flex-wrap: wrap;
+}

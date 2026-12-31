@@ -955,18 +955,18 @@ export class RoverProject extends BaseProject {
      */
     private async loadSceneIntoViewer(viewer: any): Promise<void> {
         // Load ground plane
-        const planeResponse = await fetch('/assets/rover/plane.obj');
+        const planeResponse = await fetch(`${import.meta.env.BASE_URL}assets/rover/plane.obj`);
         const planeObj = await planeResponse.text();
         viewer.load_mesh_at('ground-plane', planeObj, 0, 0, 0);
         
         // Load Wall-E rover at ORIGIN without transformation
         // Transformation will be applied via GPU matrix in updateRoverMeshTransform()
-        const wallyResponse = await fetch('/assets/rover/wally.obj');
+        const wallyResponse = await fetch(`${import.meta.env.BASE_URL}assets/rover/wally.obj`);
         const wallyObj = await wallyResponse.text();
         viewer.load_mesh_at('rover-wally', wallyObj, 0, 0, 0);
         
         // Load target cube
-        const cubeResponse = await fetch('/assets/rover/cube.obj');
+        const cubeResponse = await fetch(`${import.meta.env.BASE_URL}assets/rover/cube.obj`);
         const cubeObj = await cubeResponse.text();
         viewer.load_mesh_at('target-cube', cubeObj, 0, 0.5, 10);
     }
@@ -1129,14 +1129,14 @@ export class RoverProject extends BaseProject {
         
         try {
             // Load ground plane at origin (0, 0, 0)
-            const planeResponse = await fetch('/assets/rover/plane.obj');
+            const planeResponse = await fetch(`${import.meta.env.BASE_URL}assets/rover/plane.obj`);
             const planeContent = await planeResponse.text();
             this.viewer.load_mesh_at('ground-plane', planeContent, 0, 0, 0);
             appLogger.debug('Ground plane loaded');
             
             // Load Wally (rover) at ORIGIN without transformation
             // Transformation will be applied via GPU matrix in updateRoverMeshTransform()
-            const wallyResponse = await fetch('/assets/rover/wally.obj');
+            const wallyResponse = await fetch(`${import.meta.env.BASE_URL}assets/rover/wally.obj`);
             const wallyContent = await wallyResponse.text();
             this.roverMeshContent = wallyContent; // Store for updates
             this.viewer.load_mesh_at('rover-wally', wallyContent, 0, 0, 0);
@@ -1146,7 +1146,7 @@ export class RoverProject extends BaseProject {
             this.updateRoverMeshTransform();
             
             // Load cube at z=+10, slightly above ground (cube center at y=0.5)
-            const cubeResponse = await fetch('/assets/rover/cube.obj');
+            const cubeResponse = await fetch(`${import.meta.env.BASE_URL}assets/rover/cube.obj`);
             const cubeContent = await cubeResponse.text();
             this.viewer.load_mesh_at('target-cube', cubeContent, 0, 0.5, 10);
             appLogger.debug('Target cube loaded at z=+10');

@@ -1,6 +1,7 @@
 import type { UIComponent } from '../types/ui.types';
 import type { CompressOptions } from '../utils/compressionTypes';
 import type { StoredFile } from '../utils/compressedLibrary';
+import { EXAMPLES } from '../utils/exampleMeshes';
 import { escapeHtml, formatBytes } from '../utils/format';
 
 export type ExportFormat = 'plyc' | 'obj';
@@ -18,7 +19,7 @@ export class CompressionStageParameters implements UIComponent {
     private stage = 'load';
     private files: StoredFile[] = [];
 
-    constructor(private callbacks: { onOpenStored: (name: string) => void; onDeleteStored: (name: string) => void }) {
+    constructor(private callbacks: { onExample: (id: string) => void; onOpenStored: (name: string) => void; onDeleteStored: (name: string) => void }) {
         this.element = document.createElement('div');
         this.element.className = 'compression-stage-parameters';
         // Values outlive the form, which is rebuilt each time a stage is shown.
@@ -35,8 +36,9 @@ export class CompressionStageParameters implements UIComponent {
             if (key === 'lossless') this.showStage(this.stage);
         });
         this.element.addEventListener('click', (e) => {
-            const button = (e.target as HTMLElement).closest<HTMLElement>('[data-open], [data-delete]');
+            const button = (e.target as HTMLElement).closest<HTMLElement>('[data-open], [data-delete], [data-example]');
             if (button?.dataset.open !== undefined) this.callbacks.onOpenStored(button.dataset.open);
+            else if (button?.dataset.example !== undefined) this.callbacks.onExample(button.dataset.example);
             else if (button?.dataset.delete !== undefined) this.callbacks.onDeleteStored(button.dataset.delete);
         });
     }
@@ -66,7 +68,7 @@ export class CompressionStageParameters implements UIComponent {
                 'Load a mesh to compress, or a compressed file to stream.', `
                 <div class="param-item"><label>Mesh:</label><span>OBJ, with its MTL and images</span></div>
                 <div class="param-item"><label>Compressed:</label><span>PLYC</span></div>`,
-                'Select or drop the OBJ, MTL and image files together to get the textures. Any surface works: polygons, holes, several parts, non-manifold edges.') + this.storedFiles(),
+                'Select or drop the OBJ, MTL and image files together to get the textures. Any surface works: polygons, holes, several parts, non-manifold edges.') + this.examples() + this.storedFiles(),
             preprocess: () => this.section('🔍 Pre-process',
                 'Merges duplicated vertices, cleans degenerate faces and reports on the topology.', '',
                 'Non-manifold edges and isolated elements are kept: the codec handles them.'),
@@ -105,6 +107,16 @@ export class CompressionStageParameters implements UIComponent {
                 <p class="param-description">${description}</p>
                 <div class="param-group">${body}</div>
                 <div class="param-hint">💡 ${hint}</div>
+            </div>`;
+    }
+
+    private examples(): string {
+        return `
+            <div class="stage-params-section">
+                <h4>🧪 Examples</h4>
+                <ul class="stored-files">${EXAMPLES.map((e) => `
+                    <li><button class="example-open" data-example="${e.id}"><span>${e.icon} ${e.name}</span><span>${e.traits}</span></button></li>`).join('')}
+                </ul>
             </div>`;
     }
 

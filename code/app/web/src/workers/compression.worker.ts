@@ -310,7 +310,7 @@ const ALL = 0xffffffff;
 /** Brings bytes as decoding asks for them, whatever the bandwidth. */
 function fetchMore(): boolean {
     const before = pushed;
-    receive(pushed + 4096);
+    receive(pushed + Math.min(4096, Math.ceil(file.length / 100)));
     return pushed > before;
 }
 

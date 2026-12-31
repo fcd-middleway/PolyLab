@@ -253,8 +253,9 @@ async function main() {
             appLogger.debug('UI updated for project', { projectId: project.getId() });
         });
 
-        // Activate default project (Viewer)
-        await projectManager.switchToProject('viewer');
+        // Activate the project named in the address (as in #compression), or the default one
+        const wanted = location.hash.slice(1) || import.meta.env.VITE_START_PROJECT;
+        await projectManager.switchToProject(projects.some(p => p.getId() === wanted) ? wanted : 'viewer');
         appLogger.info('Default project activated');
 
         // ========================

@@ -7,6 +7,15 @@ export default defineConfig({
         wasm(),
         topLevelAwait()
     ],
+    build: {
+        rollupOptions: {
+            output: {
+                // No spaces in the addresses of assets: some hosts refuse them
+                assetFileNames: 'assets/[hash]-[name][extname]',
+                sanitizeFileName: (name) => name.replace(/[^\w.-]+/g, '-'),
+            }
+        }
+    },
     worker: {
         format: 'es'
     },

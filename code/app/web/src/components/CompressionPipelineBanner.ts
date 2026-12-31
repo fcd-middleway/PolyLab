@@ -1,3 +1,4 @@
+import { EXAMPLES } from '../utils/exampleMeshes';
 import type { UIComponent } from '../types/ui.types';
 import { appLogger } from '../utils/logger';
 import { escapeHtml } from '../utils/format';
@@ -46,7 +47,7 @@ export class CompressionPipelineBanner implements UIComponent {
     private onExecuteCallback: (() => void) | null = null;
     private onExecuteAllCallback: (() => void) | null = null;
     private onBatchTestCallback: (() => void) | null = null;
-    private onExampleCallback: (() => void) | null = null;
+    private onExampleCallback: ((id: string) => void) | null = null;
 
     constructor() {
         this.initializeStages();
@@ -87,10 +88,10 @@ export class CompressionPipelineBanner implements UIComponent {
                     </button>
                 </div>
                 <div class="pipeline-actions">
-                    <button class="pipeline-btn" id="example-btn" title="Load the Wall-E model with its texture">
-                        <span class="btn-icon">🤖</span>
-                        <span class="btn-text">Load example</span>
-                    </button>
+                    <select class="batch-select" id="example-select" aria-label="Example models">
+                        <option value="">Load an example...</option>
+                        ${EXAMPLES.map((e) => `<option value="${e.id}" title="${e.traits}">${e.icon} ${e.name}</option>`).join('')}
+                    </select>
                     <button class="pipeline-btn pipeline-btn-primary" id="execute-stage-btn">
                         <span class="btn-icon">▶️</span>
                         <span class="btn-text">Execute Stage</span>
@@ -161,7 +162,13 @@ export class CompressionPipelineBanner implements UIComponent {
         batchTestBtn?.addEventListener('click', () => {
             this.onBatchTestCallback?.();
         });
-        this.element.querySelector('#example-btn')?.addEventListener('click', () => this.onExampleCallback?.());
+        this.element.querySelector<HTMLSelectElement>('#example-select')?.addEventListener('change', (e) => {
+            const select = e.target as HTMLSelectElement;
+            const id = select.value;
+            // Back to the invitation, so that the same example can be chosen again.
+            select.value = '';
+            if (id) this.onExampleCallback?.(id);
+        });
     }
 
     /**
@@ -339,7 +346,7 @@ export class CompressionPipelineBanner implements UIComponent {
         this.onBatchTestCallback = callback;
     }
 
-    onExample(callback: () => void): void {
+    onExample(callback: (id: string) => void): void {
         this.onExampleCallback = callback;
     }
 

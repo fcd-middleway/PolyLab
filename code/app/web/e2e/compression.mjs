@@ -38,7 +38,7 @@ try {
     await page.goto(process.argv[2] ?? 'http://localhost:5173/');
     await page.waitForFunction(() => document.querySelector('#status-message')?.textContent.includes('Ready'));
     await page.selectOption('select', 'compression');
-    await page.click('#example-btn');
+    await page.selectOption('#example-select', 'wall-e');
     await status('Loaded');
     await page.click('[data-stage-id="compress"]');
     await page.click('#execute-stage-btn');
@@ -73,6 +73,16 @@ try {
     await page.selectOption('select', 'compression');
     await page.click('.stored-open');
     await status('Streaming');
+
+    // Every example, from loading to the complete model. A compressed one only streams.
+    await page.$eval('#player-rate', (e) => { e.value = 'Infinity'; });
+    for (const id of await page.$$eval('#example-select option', (o) => o.map((x) => x.value).filter(Boolean))) {
+        if (id === 'dragon-full') continue;
+        await page.selectOption('#example-select', id);
+        await status('Press Run All');
+        await page.click('#execute-all-btn');
+        await status('Received in');
+    }
 
     await page.click('#mode-batch');
     await page.click('#batch-test-btn');

@@ -41,9 +41,10 @@ export class CompressionPlayer implements UIComponent {
                 </label>
                 <label class="player-rate">Bandwidth
                     <select id="player-rate" class="batch-select">
+                        <option value="auto" selected>Auto (6 s)</option>
                         <option value="10000">10 KB/s</option>
                         <option value="50000">50 KB/s</option>
-                        <option value="250000" selected>250 KB/s</option>
+                        <option value="250000">250 KB/s</option>
                         <option value="1000000">1 MB/s</option>
                         <option value="Infinity">Unlimited</option>
                     </select>
@@ -71,8 +72,10 @@ export class CompressionPlayer implements UIComponent {
     }
 
     /** Simulated network speed, in bytes per second. */
-    get bytesPerSecond(): number {
-        return Number((this.get('player-rate') as HTMLSelectElement).value);
+    /** `total` is the size of the file, that the automatic bandwidth sends in six seconds. */
+    bytesPerSecond(total: number): number {
+        const value = (this.get('player-rate') as HTMLSelectElement).value;
+        return value === 'auto' ? total / 6 : Number(value);
     }
 
     /** Edges expanded by one step, or a whole level of detail. */

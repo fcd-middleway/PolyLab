@@ -26,17 +26,13 @@ import { CompressionStageParameters } from '../components/CompressionStageParame
 import { CompressionClient } from '../utils/compressionClient';
 import type { CompressionReport, LoadedSource, StreamState } from '../utils/compressionTypes';
 import { deleteFile, listFiles, readFile, saveFile } from '../utils/compressedLibrary';
+import { EXAMPLES } from '../utils/exampleMeshes';
 import { ViewerModel } from '../utils/viewerModel';
 import { escapeHtml, formatBytes } from '../utils/format';
 import { meshLogger } from '../utils/logger';
 
 /** Repository meshes used by the batch test, loaded on demand. */
 const TEST_ASSETS = import.meta.glob('../../../../../test-assets/compression/**/*.obj', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
-const EXAMPLE = import.meta.glob([
-    '../../../../../test-assets/wall-e/*.obj',
-    '../../../../../test-assets/wall-e/*.mtl',
-    '../../../../../test-assets/wall-e/Material*.png',
-], { query: '?url', import: 'default' }) as Record<string, () => Promise<string>>;
 
 const ORIGINAL_ID = 'compression-original';
 const DECODED_ID = 'compression-decoded';
@@ -139,6 +135,7 @@ export class CompressionProject extends BaseProject {
         this.statusBar = statusBar;
 
         this.parameters = new CompressionStageParameters({
+            onExample: (id) => { void this.loadExample(id); },
             onOpenStored: (name) => { void this.openStored(name); },
             onDeleteStored: (name) => { void deleteFile(name).then(() => this.refreshLibrary()); }
         });
@@ -167,7 +164,7 @@ export class CompressionProject extends BaseProject {
         });
         this.banner.onExecuteAll(() => { void this.executeAllStages(); });
         this.banner.onBatchTest(() => { void this.runBatchTest(); });
-        this.banner.onExample(() => { void this.loadExample(); });
+        this.banner.onExample((id) => { void this.loadExample(id); });
     }
 
     async init(viewer: any): Promise<void> {
@@ -254,15 +251,14 @@ export class CompressionProject extends BaseProject {
         if (compressed && this.file) await this.executeStage('stream');
     }
 
-    private async loadExample(): Promise<void> {
-        this.setStatus('Loading the example...');
+    private async loadExample(id: string): Promise<void> {
+        const example = EXAMPLES.find((e) => e.id === id);
+        if (!example) return;
+        this.setStatus(`Loading ${example.name}...`);
         try {
-            const files = await Promise.all(Object.entries(EXAMPLE).map(async ([path, url]) => {
-                const response = await fetch(await url());
-                if (!response.ok) throw new Error(`Cannot load ${path}`);
-                return new File([await response.blob()], path.split('/').pop()!);
-            }));
-            await this.openFiles(files);
+            await this.openFiles(await example.files());
+            if (this.source) this.setStatus(`✅ Loaded ${example.name}: ${example.traits}. Press Run All to compress and stream it`);
+            else if (this.file) this.setStatus(`📡 Streaming ${example.name}`);
         } catch (error) {
             this.setStatus(`❌ ${messageOf(error)}`);
         }
@@ -409,11 +405,11 @@ export class CompressionProject extends BaseProject {
         if (!this.file) throw new Error('Compress a mesh or open a compressed file first');
         const { name, bytes } = this.file;
         if (this.parameters!.exportFormat === 'plyc') {
-            download(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), name);
+            await download(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), name);
             this.setStatus(`💾 ${name} (${formatBytes(bytes.length)})`);
         } else {
             const objName = name.replace(/\.plyc$/i, '') + `-level-${this.stream?.level ?? 0}.obj`;
-            download(new Blob([await this.client!.exportObj()], { type: 'text/plain' }), objName);
+            await download(new Blob([await this.client!.exportObj()], { type: 'text/plain' }), objName);
             this.setStatus(`💾 ${objName}`);
         }
     }
@@ -443,7 +439,7 @@ export class CompressionProject extends BaseProject {
         let arrived = this.stream?.received ?? 0;
         while (!this.stopRequested) {
             const now = performance.now();
-            const rate = this.player!.bytesPerSecond;
+            const rate = this.player!.bytesPerSecond(this.stream?.total ?? 0);
             arrived += (rate * (now - last)) / 1000;
             last = now;
             // Without a bandwidth limit, one level per frame keeps the refinement visible.
@@ -739,7 +735,15 @@ function countTriangles(parts: { indices: Uint32Array }[]): number {
     return parts.reduce((n, p) => n + p.indices.length / 3, 0);
 }
 
-function download(blob: Blob, name: string): void {
+async function download(blob: Blob, name: string): Promise<void> {
+    // Inside a Claude artifact, plain downloads are blocked and go through the host.
+    const host = (window as any).claude;
+    if (host?.use) {
+        const downloads = await host.use('downloads');
+        if (!downloads) throw new Error('Downloads are not available here');
+        await downloads.save({ filename: name, data: blob });
+        return;
+    }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = name;

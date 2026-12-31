@@ -14,9 +14,9 @@ pub fn check_lossless(name: &str, input: &PolyMesh, merge: bool, link: bool, kin
     let (full, _, _) = CodecMesh::build(input, 12, 12, merge, link).unwrap();
     full.validate().unwrap_or_else(|e| panic!("{name}: input: {e}"));
     let has_uv = input.has_uvs();
-    let metric = Metric::new(kind, 0.5, &full);
+    let mut metric = Metric::new(kind, 0.5, &full);
     let mut m = full.clone();
-    let waves = decimate(&mut m, &metric, size, &mut |_| {});
+    let waves = decimate(&mut m, &mut metric, size, &mut |_| {});
     m.validate().unwrap_or_else(|e| panic!("{name}: base: {e}"));
 
     // Base mesh in the decoder's numbering.
@@ -186,6 +186,11 @@ fn textured_file(opt: &Options) -> (PolyMesh, Vec<u8>) {
     let (bytes, r) = compress(&m, &tex, opt, &mut |_, _| {}).unwrap();
     assert_eq!(r.total_bytes, bytes.len());
     assert_eq!(r.total_bytes, r.header_bytes + r.mesh_bytes + r.texture_bytes);
+    // Each packet also holds its size and its last partial byte.
+    let bits: f64 = r.parts.iter().sum();
+    let rest = r.mesh_bytes as f64 * 8.0 - bits;
+    // The exact coordinates of a lossless file are counted apart.
+    assert!(rest > 0.0 && (opt.lossless || rest < 40.0 * r.waves as f64), "{bits} {r:?}");
     (m, bytes)
 }
 
@@ -470,4 +475,45 @@ fn files_of_the_first_version_still_open() {
     assert!(d.finished() && d.mesh().unwrap().canonical() == now.mesh().unwrap().canonical());
     let g = d.header().unwrap();
     assert_eq!(g.levels, (1..=g.mesh_packets + g.texture_packets).collect::<Vec<_>>());
+}
+
+/// Faces must not turn over, even little by little: the comparison is with the original.
+#[test]
+fn simplified_surfaces_keep_their_front() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    // A rough sphere, with thin triangles near its poles.
+    let mut rng = StdRng::seed_from_u64(3);
+    let (n, k) = (160, 80);
+    let mut obj = String::new();
+    for j in 0..=k {
+        for i in 0..n {
+            let (a, h) = (i as f32 / n as f32 * std::f32::consts::TAU, j as f32 / k as f32 * std::f32::consts::PI);
+            let r = if j % k == 0 { 1.0 } else { 1.0 + rng.gen_range(0.0..0.01) };
+            obj += &format!("v {} {} {}\n", r * h.sin() * a.cos(), r * h.cos(), r * h.sin() * a.sin());
+        }
+    }
+    let id = |i: usize, j: usize| j * n + i % n + 1;
+    for j in 0..k {
+        for i in 0..n {
+            obj += &format!("f {} {} {}\nf {} {} {}\n", id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j), id(i + 1, j + 1), id(i, j + 1));
+        }
+    }
+    let m = PolyMesh::from_obj(&obj).unwrap();
+    let (data, report) = compress(&m, &[], &Options::default(), &mut |_, _| {}).unwrap();
+    let mut full = Decoder::new();
+    full.push(&data);
+    while full.step().unwrap().is_some() {}
+    let reference = full.render_mesh().unwrap();
+    let mut d = Decoder::new();
+    d.push(&data);
+    let mut seen = 0;
+    while d.step().unwrap().is_some() {
+        let vertices = d.mesh().unwrap().num_verts;
+        if (100..report.vertices / 2).contains(&vertices) {
+            let turned = crate::progressive::error::turned_area(&reference, &d.render_mesh().unwrap());
+            assert!(turned < 0.005, "{turned} at {vertices} vertices");
+            seen += 1;
+        }
+    }
+    assert!(seen > 3);
 }

@@ -785,6 +785,8 @@ export class CompressionProject extends BaseProject {
                 rows.push(['Mesh', formatBytes(this.report.meshBytes + this.report.headerBytes)]);
                 rows.push(['Textures', formatBytes(this.report.textureBytes)]);
                 rows.push(['Mesh bits per vertex', ((8 * (this.report.meshBytes + this.report.headerBytes)) / Math.max(1, this.report.vertices)).toFixed(1)]);
+                const names = ['– vertices to split', '– positions', '– edges and faces', '– texture coordinates'];
+                this.report.parts.forEach((bits, i) => { if (bits > 0) rows.push([names[i], (bits / Math.max(1, this.report!.vertices)).toFixed(1)]); });
             }
             if (this.source) rows.push(['Ratio', `${(this.source.bytes / Math.max(1, this.stream?.total ?? 0)).toFixed(1)}×`]);
             add('Compressed', rows);

@@ -143,6 +143,8 @@ struct JsReport {
     packets: usize,
     header_bytes: usize,
     mesh_bytes: usize,
+    /// Selection, geometry, connectivity, texture coordinates.
+    parts: Vec<f64>,
     texture_bytes: usize,
     total_bytes: usize,
 }
@@ -293,6 +295,7 @@ impl CompressionSource {
             packets: r.packets,
             header_bytes: r.header_bytes,
             mesh_bytes: r.mesh_bytes,
+            parts: r.parts.to_vec(),
             texture_bytes: r.texture_bytes,
             total_bytes: r.total_bytes,
         })

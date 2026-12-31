@@ -46,6 +46,9 @@ pub trait Coder {
     fn bit(&mut self, p: &mut Prob, bit: bool) -> bool;
     /// `n` equiprobable bits (`n <= 32`).
     fn raw(&mut self, value: u32, n: u32) -> u32;
+    /// Says what the next bits describe, for statistics.
+    #[inline]
+    fn part(&mut self, _part: usize) {}
 
     /// Non-negative integer: adaptive bit length, then two adaptive mantissa bits.
     fn uint(&mut self, m: &mut IntModel, value: u32) -> u32 {
@@ -105,7 +108,13 @@ pub struct BinaryEncoder {
     pending: u64,
     started: bool,
     out: Vec<u8>,
+    part: usize,
+    part_start: f64,
+    spent: [f64; PARTS],
 }
+
+/// Number of kinds of data told apart by [`Coder::part`].
+pub const PARTS: usize = 4;
 
 impl Default for BinaryEncoder {
     fn default() -> Self {
@@ -115,7 +124,18 @@ impl Default for BinaryEncoder {
 
 impl BinaryEncoder {
     pub fn new() -> Self {
-        Self { low: 0, range: u32::MAX, cache: 0, pending: 0, started: false, out: Vec::new() }
+        Self { low: 0, range: u32::MAX, cache: 0, pending: 0, started: false, out: Vec::new(), part: 0, part_start: 0.0, spent: [0.0; PARTS] }
+    }
+
+    /// Bits written so far, with fractions.
+    fn position(&self) -> f64 {
+        ((self.out.len() as u64 + self.pending) * 8 + self.started as u64 * 8) as f64 + 32.0 - (self.range as f32).log2() as f64
+    }
+
+    /// Bits spent on each part.
+    pub fn spent(&mut self) -> [f64; PARTS] {
+        self.part(self.part);
+        self.spent
     }
 
     /// Bytes produced so far.
@@ -198,6 +218,11 @@ impl Coder for BinaryEncoder {
             }
         }
         value
+    }
+    fn part(&mut self, part: usize) {
+        let now = self.position();
+        self.spent[self.part] += now - self.part_start;
+        (self.part, self.part_start) = (part, now);
     }
 }
 

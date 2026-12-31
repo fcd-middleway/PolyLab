@@ -135,6 +135,20 @@ try {
     await page.click('[data-stage-id="load"]');
     check('the properties panel opens again', await page.isVisible('.stream-url input') && !(await page.$('.details-panel.collapsed')));
 
+    // The wheel scrolls the panel under the mouse, and moves the camera only over the scene.
+    const panel = page.locator('.details-panel .panel-content').first();
+    await page.click('[data-stage-id="compress"]');
+    await panel.hover();
+    await page.mouse.wheel(0, 400);
+    await page.waitForFunction(() => document.querySelector('.details-panel .panel-content').scrollTop > 100);
+    check('the properties panel scrolls', true);
+    const scene = page.locator('canvas').first();
+    const before = await scene.screenshot();
+    await scene.hover();
+    await page.mouse.wheel(0, 400);
+    await page.waitForTimeout(1000);
+    check('the wheel zooms over the scene', !before.equals(await scene.screenshot()));
+
     // From another site, as it arrives.
     const open = async (url) => {
         await page.click('[data-stage-id="load"]');

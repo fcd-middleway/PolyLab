@@ -71,8 +71,12 @@ impl<'a> Grid<'a> {
         ((c[2] * self.n[1] + c[1]) * self.n[0] + c[0]) as usize
     }
     fn distance(&self, p: Vec3) -> f32 {
+        self.nearest(p).0
+    }
+    /// Distance to the mesh, and the triangle it is reached on.
+    fn nearest(&self, p: Vec3) -> (f32, u32) {
         let c = self.cell_of(p);
-        let mut best = f32::INFINITY;
+        let (mut best, mut on) = (f32::INFINITY, 0);
         let reach = *self.n.iter().max().unwrap();
         for r in 0..=reach {
             // Everything beyond ring r - 1 is at least (r - 1) cells away.
@@ -88,7 +92,10 @@ impl<'a> Grid<'a> {
                         if x >= 0 && x < self.n[0] {
                             let i = self.index([x, y, z]);
                             for &t in &self.items[self.start[i] as usize..self.start[i + 1] as usize] {
-                                best = best.min(point_triangle_dist2(p, &self.tri(t)));
+                                let d = point_triangle_dist2(p, &self.tri(t));
+                                if d < best {
+                                    (best, on) = (d, t);
+                                }
                             }
                         }
                         x += step;
@@ -96,8 +103,28 @@ impl<'a> Grid<'a> {
                 }
             }
         }
-        best.sqrt()
+        (best.sqrt(), on)
     }
+}
+
+/// Part of the area of `other` that shows its back where the reference shows its front.
+/// Meant for surfaces with consistent faces.
+pub fn turned_area(reference: &RenderMesh, other: &RenderMesh) -> f32 {
+    if reference.indices.is_empty() {
+        return 0.0;
+    }
+    let all = || reference.positions.chunks_exact(3).map(Vec3::from_slice);
+    let grid = Grid::new(reference, all().fold(Vec3::INFINITY, Vec3::min), all().fold(Vec3::NEG_INFINITY, Vec3::max));
+    let (mut turned, mut total) = (0f64, 0f64);
+    for t in other.indices.chunks_exact(3) {
+        let [a, b, c] = [other.point(t[0]), other.point(t[1]), other.point(t[2])];
+        let n = (b - a).cross(c - a);
+        let on = grid.nearest((a + b + c) / 3.0).1 as usize * 3;
+        let front: Vec3 = reference.indices[on..on + 3].iter().map(|&i| Vec3::from_slice(&reference.normals[i as usize * 3..])).sum();
+        total += n.length() as f64;
+        turned += if n.dot(front) < 0.0 { n.length() as f64 } else { 0.0 };
+    }
+    (turned / total.max(f64::MIN_POSITIVE)) as f32
 }
 
 /// `None` when either mesh has no face.

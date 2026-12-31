@@ -56,6 +56,13 @@ impl Default for Model {
     }
 }
 
+/// What the bits of a wave describe: which vertices are split, positions, edges and faces,
+/// texture coordinates.
+const SELECTION: usize = 0;
+const GEOMETRY: usize = 1;
+const CONNECTIVITY: usize = 2;
+const TEXCOORDS: usize = 3;
+
 /// Per-stream constants.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Shape {
@@ -119,6 +126,7 @@ pub fn code_wave<C: Coder>(
     mut truth: Option<&mut Truth>,
     s: &mut WaveScratch,
 ) -> Result<usize, String> {
+    c.part(SELECTION);
     code_tree(c, m, model, seeds, truth.as_deref(), s);
     for i in 0..s.splits.len() {
         code_split(c, m, model, shape, s.splits[i], truth.as_deref_mut())?;
@@ -370,6 +378,7 @@ pub fn code_split<C: Coder>(
     let mid = m.verts[s as usize].pos;
 
     // --- Geometry: one vector, s0 - s1, in the local frame. ---
+    c.part(GEOMETRY);
     let frame = Frame::new(m, s);
     let mut swap = false;
     let mut local = [0; 3];
@@ -410,6 +419,7 @@ pub fn code_split<C: Coder>(
     };
 
     // --- Connectivity: edges. ---
+    c.part(CONNECTIVITY);
     let nbrs = m.verts[s as usize].nbrs.clone();
     let faces = m.verts[s as usize].faces.clone();
     let deg = nbrs.len();
@@ -510,6 +520,7 @@ pub fn code_split<C: Coder>(
     let mut merged: SmallVec<[(Uv, Uv, Uv); 4]> = SmallVec::new(); // (coarse, at s0, at s1)
     let mut new_uv: SmallVec<[[Uv; 2]; 8]> = SmallVec::new();
     if shape.has_uv {
+        c.part(TEXCOORDS);
         let mut values: SmallVec<[Uv; 4]> = SmallVec::new();
         for &f in &faces {
             let f = &m.faces[f as usize];
@@ -613,6 +624,7 @@ pub fn code_split<C: Coder>(
         };
         let mut n = 0;
         loop {
+            c.part(CONNECTIVITY);
             let ctx = n.min(2) * 4 + along.len().min(3);
             if !c.bit(&mut model.tri_count[ctx], n < todo.len()) {
                 break;
@@ -646,6 +658,7 @@ pub fn code_split<C: Coder>(
             }
             let mut out = [[0; 2]; 3];
             if shape.has_uv {
+                c.part(TEXCOORDS);
                 // Candidates: the faces across the shared edges first, then anything known.
                 let mut lists: [SmallVec<[Uv; 8]>; 3] = Default::default();
                 let mut add = |l: usize, u: Uv| {

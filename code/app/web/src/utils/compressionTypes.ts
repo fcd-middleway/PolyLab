@@ -69,6 +69,8 @@ export interface CompressionReport {
     /** Duration of each phase, in milliseconds. */
     phases: Record<string, number>;
     headerBytes: number; meshBytes: number; textureBytes: number; totalBytes: number;
+    /** Bits spent on the vertices to split, on positions, on edges and faces, on texture coordinates. */
+    parts: number[];
 }
 
 export interface StreamHeader {

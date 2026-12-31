@@ -286,7 +286,7 @@ pub enum WaveSize {
 /// are adjacent. The splits of a wave are then independent and can be coded in any order.
 pub fn decimate(
     m: &mut CodecMesh,
-    metric: &Metric,
+    metric: &mut Metric,
     size: WaveSize,
     progress: &mut dyn FnMut(f32),
 ) -> Vec<Wave> {
@@ -312,12 +312,15 @@ pub fn decimate(
         }
         dirty.fill(false);
         locked.fill(false);
-        let usable = || edges.iter().map(|e| e.2).filter(|w| w.is_finite());
-        let (count, total, least) = usable().fold((0usize, 0f64, f32::INFINITY), |(n, t, l), w| (n + 1, t + w as f64, l.min(w)));
+        let mean = |below: f32| edges.iter().map(|e| e.2).filter(|&w| w < below)
+            .fold((0usize, 0f64, f32::INFINITY), |(n, t, l), w| (n + 1, t + w as f64, l.min(w)));
+        // Last resorts wait until nothing else is left, and do not weigh on the mean.
+        let (count, total, least) = Some(mean(metric.last_resort())).filter(|m| m.0 > 0).unwrap_or_else(|| mean(f32::INFINITY));
         if count == 0 {
             break;
         }
         let limit = match size {
+            WaveSize::Maximal if least < metric.last_resort() => metric.last_resort().next_down(),
             WaveSize::Maximal => f32::MAX,
             WaveSize::Dynamic(k) => ((total / count as f64) as f32 * k).max(least),
         };
@@ -330,6 +333,7 @@ pub fn decimate(
                 continue;
             }
             let c = m.contract(a, b);
+            metric.merge(a, b);
             locked[a as usize] = true;
             locked[b as usize] = true;
             for l in &c.links {

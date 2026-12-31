@@ -35,7 +35,7 @@ impl MetricKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Metric {
     pub kind: MetricKind,
     pub alpha: f32,
@@ -43,7 +43,16 @@ pub struct Metric {
     pub diagonal: f32,
     /// Optional limit of section 3.6: put off contractions that turn a face over.
     pub avoid_flips: bool,
+    /// Where the original surface faces around each vertex: the area-weighted normals of the
+    /// faces around all the vertices it now stands for. A face can turn over little by little,
+    /// each contraction looking harmless, so the comparison is always made with the original.
+    fronts: Vec<Vec3>,
+    /// Same, adding the lengths of these normals.
+    areas: Vec<f32>,
 }
+
+/// Normals that cancel out more than this say nothing of where a surface faces.
+const COHERENCE: f32 = 0.3;
 
 type Tri = [Vec3; 3];
 
@@ -107,7 +116,42 @@ impl Metric {
     pub fn new(kind: MetricKind, alpha: f32, m: &CodecMesh) -> Self {
         let (lo, hi) = m.verts.iter().filter(|v| v.alive).map(|v| v3(v.pos))
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(p), b.max(p)));
-        Self { kind, alpha, avoid_flips: true, diagonal: if lo.x <= hi.x { lo.distance(hi) } else { 0.0 } }
+        let mut fronts = vec![Vec3::ZERO; m.verts.len()];
+        let mut areas = vec![0f32; m.verts.len()];
+        for f in m.faces.iter().filter(|f| f.alive) {
+            let at = |i: usize| v3(m.verts[f.corners[i].v as usize].pos);
+            let normal: Vec3 = (1..f.corners.len() - 1).map(|i| (at(i) - at(0)).cross(at(i + 1) - at(0))).sum();
+            for c in &f.corners {
+                fronts[c.v as usize] += normal;
+                areas[c.v as usize] += normal.length();
+            }
+        }
+        Self { kind, alpha, avoid_flips: true, fronts, areas, diagonal: if lo.x <= hi.x { lo.distance(hi) } else { 0.0 } }
+    }
+
+    /// Follows a contraction of `s1` into `s0`.
+    pub fn merge(&mut self, s0: u32, s1: u32) {
+        let front = self.fronts[s1 as usize];
+        self.fronts[s0 as usize] += front;
+        self.areas[s0 as usize] += self.areas[s1 as usize];
+    }
+
+    /// Whether moving a corner of a triangle turns it over, given its normals before and after
+    /// and where the original surface faces at its corners.
+    pub fn turns(before: Vec3, after: Vec3, front: Vec3) -> bool {
+        before.dot(after) < 0.0
+            || (after.dot(front) < 0.0 && before.dot(front) * after.length() >= after.dot(front) * before.length())
+    }
+
+    /// Where the original surface faces at a vertex, or at the merger of two. Zero when it faces
+    /// all ways, as around a small part reduced to a few vertices.
+    pub fn front(&self, a: u32, b: Option<u32>) -> Vec3 {
+        let (mut n, mut area) = (self.fronts[a as usize], self.areas[a as usize]);
+        if let Some(b) = b {
+            n += self.fronts[b as usize];
+            area += self.areas[b as usize];
+        }
+        if n.length_squared() < (COHERENCE * area).powi(2) { Vec3::ZERO } else { n.normalize_or_zero() }
     }
 
     /// Weight above all others.
@@ -133,12 +177,17 @@ impl Metric {
         let len = pa.distance(pb);
         let haus = |s: &mut MetricScratch| self.hausdorff(m, a, b, [pa, pb], len, s);
         let text = || len * 0.5 * m.displaced_borders(a, b) as f32;
-        match self.kind {
+        // `f32::MAX` stands for the last resort, whatever the kind.
+        let w = match self.kind {
             MetricKind::EdgeLength => len,
             MetricKind::Geometry => haus(s),
             MetricKind::Texture => text(),
-            MetricKind::Combined => self.alpha * haus(s) + (1.0 - self.alpha) * text(),
-        }
+            MetricKind::Combined => match haus(s) {
+                f32::MAX => f32::MAX,
+                h => self.alpha * h + (1.0 - self.alpha) * text(),
+            },
+        };
+        if w == f32::MAX { self.last_resort() } else { w }
     }
 
     fn hausdorff(&self, m: &CodecMesh, a: u32, b: u32, [pa, pb]: [Vec3; 2], len: f32, s: &mut MetricScratch) -> f32 {
@@ -146,13 +195,13 @@ impl Metric {
             return self.diagonal + len;
         }
         let mid = v3(midpoint(m.verts[a as usize].pos, m.verts[b as usize].pos));
-        patches(m, a, b, mid, s);
+        patches(self, m, a, b, mid, s);
         if m.creates_dangling_edge(a, b) {
             let area = |t: &[Tri]| t.iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5).sum::<f32>();
             return 2.0 * self.diagonal + (area(&s.old) - area(&s.new)).abs();
         }
         if self.avoid_flips && s.flipped {
-            return 2.0 * self.diagonal + len;
+            return f32::MAX;
         }
         let to = |p: Vec3, tris: &[Tri]| tris.iter().map(|t| point_triangle_dist2(p, t)).fold(f32::INFINITY, f32::min);
         // A patch may lose all its faces without leaving an edge behind (duplicated faces).
@@ -162,10 +211,11 @@ impl Metric {
 }
 
 /// Triangles around the edge before and after the contraction.
-fn patches(m: &CodecMesh, a: u32, b: u32, mid: Vec3, s: &mut MetricScratch) {
+fn patches(metric: &Metric, m: &CodecMesh, a: u32, b: u32, mid: Vec3, s: &mut MetricScratch) {
     s.old.clear();
     s.new.clear();
     s.flipped = false;
+    let merged = metric.front(a, Some(b));
     for (from, &f) in m.verts[a as usize].faces.iter().map(|f| (a, f)).chain(m.verts[b as usize].faces.iter().map(|f| (b, f))) {
         let f = &m.faces[f as usize];
         if from == b && f.index_of(a).is_some() {
@@ -179,7 +229,10 @@ fn patches(m: &CodecMesh, a: u32, b: u32, mid: Vec3, s: &mut MetricScratch) {
             if touched.iter().filter(|&&t| t).count() < 2 {
                 let q: Tri = std::array::from_fn(|k| if touched[k] { mid } else { p[k] });
                 let normal = |t: &Tri| (t[1] - t[0]).cross(t[2] - t[0]);
-                s.flipped |= normal(&p).dot(normal(&q)) < 0.0;
+                if metric.avoid_flips && touched.contains(&true) {
+                    let front: Vec3 = (0..3).map(|k| if touched[k] { merged } else { metric.front(c[k], None) }).sum();
+                    s.flipped |= Metric::turns(normal(&p), normal(&q), front);
+                }
                 s.new.push(q);
             }
         }

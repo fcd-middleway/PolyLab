@@ -13,7 +13,7 @@ use super::render_mesh::RenderMesh;
 use super::simplify::{decimate, WaveSize};
 use super::texture::{TextureInfo, TextureState};
 use super::wave_codec::*;
-use crate::entropy::binary::{BinaryDecoder, BinaryEncoder, DecoderState};
+use crate::entropy::binary::{BinaryDecoder, BinaryEncoder, DecoderState, PARTS};
 use polylab_core::PolyMesh;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -94,6 +94,9 @@ pub struct CompressionReport {
     pub packets: usize,
     pub header_bytes: usize,
     pub mesh_bytes: usize,
+    /// Bits spent on the choice of the vertices to split, on positions, on edges and faces, and
+    /// on texture coordinates.
+    pub parts: [f64; PARTS],
     pub texture_bytes: usize,
     pub total_bytes: usize,
     pub preprocess: PreprocessReport,
@@ -308,8 +311,8 @@ pub fn compress(
     }
 
     progress("simplify", 0.0);
-    let metric = Metric::new(opt.metric, opt.alpha, &m);
-    let waves = decimate(&mut m, &metric, opt.wave, &mut |f| progress("simplify", f));
+    let mut metric = Metric::new(opt.metric, opt.alpha, &m);
+    let waves = decimate(&mut m, &mut metric, opt.wave, &mut |f| progress("simplify", f));
 
     // Base mesh, renumbered.
     let mut base = CodecMesh::default();
@@ -351,12 +354,14 @@ pub fn compress(
     let seeds = replica.num_verts;
     let mut model = Model::default();
     let mut scratch = WaveScratch::default();
+    let mut parts = [0.0; PARTS];
     let mut mesh_packets = Vec::with_capacity(waves.len());
     for (k, wave) in waves.iter().rev().enumerate() {
         truth.start(wave);
         let mut e = BinaryEncoder::new();
         let n = code_wave(&mut e, &mut replica, &mut model, shape, seeds, Some(&mut truth), &mut scratch)?;
         debug_assert_eq!(n, wave.len());
+        parts.iter_mut().zip(e.spent()).for_each(|(p, s)| *p += s);
         mesh_packets.push(e.finish());
         progress("encode", (k + 1) as f32 / waves.len() as f32);
     }
@@ -423,6 +428,7 @@ pub fn compress(
         vertices: nv,
         faces: nf,
         edges: ne,
+        parts,
         waves: num_waves,
         packets: mesh_packets.len() + tex_order.len(),
         preprocess: pre,
@@ -546,11 +552,11 @@ fn multiplex(
 ) -> Result<Vec<bool>, String> {
     // More pixels than the views can show would be wasted.
     const TEXTURE_SIZE: u32 = 2 * perceptual::SIZE as u32;
-    // A single texture packet may show nothing by itself while the next ones do, so the
-    // gain of several packets in a row is considered too.
-    let (jumps, views): (&[usize], usize) = match rule {
-        Multiplex::Gain { views } => (&[1, 3, 6], views),
-        Multiplex::Thesis { views } => (&[1], views),
+    // A single packet may show nothing by itself while the next ones do, so the gain of
+    // several packets in a row is considered too, for the textures and for the mesh.
+    let (jumps, waves, views): (&[usize], &[usize], usize) = match rule {
+        Multiplex::Gain { views } => (&[1, 3, 6], &[1, 2, 4, 8], views),
+        Multiplex::Thesis { views } => (&[1], &[1], views),
         Multiplex::Proportional => unreachable!(),
     };
     let full_render = RenderMesh::new(full, q);
@@ -578,14 +584,18 @@ fn multiplex(
     let mut views = step_mesh(0)?;
     plan.push(false);
     i += 1;
-    let mut next_views = if i < mesh_packets.len() { Some(step_mesh(i)?) } else { None };
+    // Renders of the mesh after each of the next waves.
+    let mut coming: std::collections::VecDeque<_> = Default::default();
     // Textures as they will be after each of the next packets.
     let mut fetched = 0;
     let mut ahead: std::collections::VecDeque<(usize, Luma)> = Default::default();
     let value = |v: &[perceptual::ViewBuffer], l: &[Luma]| perceptual::score(&refs, &perceptual::shade(v, l, texture_of));
     let tex_cost = |j: usize| tex_packets[tex_order[j].0][tex_order[j].1].len() + 4;
     let mut current = value(&views, &now);
-    while let Some(nv) = next_views.as_ref().filter(|_| j < tex_order.len()) {
+    while i < mesh_packets.len() && j < tex_order.len() {
+        while coming.len() < *waves.last().unwrap() && i + coming.len() < mesh_packets.len() {
+            coming.push_back(step_mesh(i + coming.len())?);
+        }
         while ahead.len() < *jumps.last().unwrap() && fetched < tex_order.len() {
             let (t, k) = tex_order[fetched];
             states[t].decode_packet(&tex_packets[t][k])?;
@@ -597,12 +607,18 @@ fn multiplex(
             // Invisible gains are floored so that the cheaper packet goes first.
             _ => (s - current).max(1e-6) / c as f32,
         };
-        let with_mesh = value(nv, &now);
-        let mesh_ratio = ratio(with_mesh, mesh_packets[i].len() + 2);
-        let mut best = (0, mesh_ratio, 0.0);
+        // Waves, texture packets, gain per byte, score.
+        let mut best = (0, 0, f32::NEG_INFINITY, 0.0);
+        for n in waves.iter().copied().filter(|&n| n <= coming.len()) {
+            let s = value(&coming[n - 1], &now);
+            let r = ratio(s, mesh_packets[i..i + n].iter().map(|p| p.len() + 2).sum());
+            if r > best.2 {
+                best = (n, 0, r, s);
+            }
+        }
         // The second packet is always a texture packet.
         if j == 0 && matches!(rule, Multiplex::Thesis { .. }) {
-            best.1 = f32::NEG_INFINITY;
+            best.2 = f32::NEG_INFINITY;
         }
         let reach = ahead.len();
         for n in jumps.iter().copied().filter(|&n| n <= reach) {
@@ -611,23 +627,20 @@ fn multiplex(
             let s = value(&views, &now);
             (0..n).rev().for_each(|k| std::mem::swap(&mut now[ahead[k].0], &mut ahead[k].1));
             let r = ratio(s, (j..j + n).map(tex_cost).sum());
-            if r > best.1 {
-                best = (n, r, s);
+            if r > best.2 {
+                best = (0, n, r, s);
             }
         }
+        current = best.3;
+        for (t, l) in ahead.drain(..best.1) {
+            now[t] = l;
+            plan.push(true);
+            j += 1;
+        }
         if best.0 > 0 {
-            for (t, l) in ahead.drain(..best.0) {
-                now[t] = l;
-                plan.push(true);
-                j += 1;
-            }
-            current = best.2;
-        } else {
-            views = next_views.take().unwrap();
-            current = with_mesh;
-            plan.push(false);
-            i += 1;
-            next_views = if i < mesh_packets.len() { Some(step_mesh(i)?) } else { None };
+            views = coming.drain(..best.0).next_back().unwrap();
+            plan.resize(plan.len() + best.0, false);
+            i += best.0;
         }
         progress((i + j) as f32 / (mesh_packets.len() + tex_order.len()) as f32);
     }

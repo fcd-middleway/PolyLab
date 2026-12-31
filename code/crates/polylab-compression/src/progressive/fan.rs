@@ -130,7 +130,10 @@ pub fn weight(metric: &Metric, m: &CodecMesh, (a, fa): (u32, &Fan), (b, fb): (u3
     let mid = v3(midpoint(fa.pos, fb.pos));
     let mut flipped = false;
     // A triangle keeps its side if both normals point the same way.
-    let turns = |c: Vec3, [u, w]: [Vec3; 2]| (u - c).cross(w - c).dot((u - mid).cross(w - mid)) < 0.0;
+    let front = metric.front(a, Some(b));
+    let turns = |c: Vec3, [u, w]: [Vec3; 2], o: [u32; 2]| {
+        metric.avoid_flips && Metric::turns((u - c).cross(w - c), (u - mid).cross(w - mid), front + metric.front(o[0], None) + metric.front(o[1], None))
+    };
     for (i, &o) in fa.opposite.iter().enumerate() {
         if o[0] == b || o[1] == b {
             s.shared.push(if o[0] == b { o[1] } else { o[0] });
@@ -139,13 +142,13 @@ pub fn weight(metric: &Metric, m: &CodecMesh, (a, fa): (u32, &Fan), (b, fb): (u3
         if fb.opposite.iter().any(|&p| same(o, p)) {
             return metric.last_resort();
         }
-        flipped |= turns(fa.centre, fa.ends[i]);
+        flipped |= turns(fa.centre, fa.ends[i], o);
         s.kept.push(fa.ends[i]);
     }
     let kept_a = s.kept.len();
     for (i, &o) in fb.opposite.iter().enumerate() {
         if o[0] != a && o[1] != a {
-            flipped |= turns(fb.centre, fb.ends[i]);
+            flipped |= turns(fb.centre, fb.ends[i], o);
             s.kept.push(fb.ends[i]);
         }
     }
@@ -166,8 +169,8 @@ pub fn weight(metric: &Metric, m: &CodecMesh, (a, fa): (u32, &Fan), (b, fb): (u3
             let old = area(fa.centre, &fa.ends) + area(fb.centre, &s.kept[kept_a..]);
             return 2.0 * metric.diagonal + (old - area(mid, &s.kept)).abs();
         }
-        if metric.avoid_flips && flipped {
-            return 2.0 * metric.diagonal + len;
+        if flipped {
+            return f32::MAX;
         }
         if s.kept.is_empty() {
             return len;
@@ -177,10 +180,14 @@ pub fn weight(metric: &Metric, m: &CodecMesh, (a, fa): (u32, &Fan), (b, fb): (u3
         let [d1] = nearest([mid], fb.centre, &s.kept[kept_a..]);
         da.max(db).max(d0.min(d1)).sqrt()
     };
-    match metric.kind {
+    let w = match metric.kind {
         MetricKind::EdgeLength => len,
         MetricKind::Geometry => haus(),
         MetricKind::Texture => text(),
-        MetricKind::Combined => metric.alpha * haus() + (1.0 - metric.alpha) * text(),
-    }
+        MetricKind::Combined => match haus() {
+            f32::MAX => f32::MAX,
+            h => metric.alpha * h + (1.0 - metric.alpha) * text(),
+        },
+    };
+    if w == f32::MAX { metric.last_resort() } else { w }
 }

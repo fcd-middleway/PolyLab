@@ -4,9 +4,9 @@
 //! plyc compress in.obj out.plyc [--bits N] [--metric NAME] [--floor N] [--lossless]
 //!      [--link] [--order thesis|gain|proportional] [--views N]
 //! plyc info in.plyc            size and error of each level of detail
-//! plyc rate in.obj [...]       size, times, and error (1e-4 of the diagonal) at the rates of the
+//! plyc rate in.obj [...]       size, times, error (1e-4 of the diagonal) and share of the area seen from behind at the rates of the
 //!                              thesis (table 4.2), without textures
-//! plyc quality in.plyc         MS-SSIM after 5, 10, 20, 40, 80, 160 and 320 KB
+//! plyc quality in.plyc         MS-SSIM after 1, 2, 5, 10, 20, 40, 80, 160 and 320 KB
 //! ```
 use polylab_compression::progressive::*;
 use polylab_core::poly_mesh::{parse_mtl_diffuse, ObjReader, PolyMesh};
@@ -103,17 +103,19 @@ fn main() {
             full.push(&data);
             while full.step().unwrap().is_some() {}
             assert!(full.finished());
+            let part = r.parts.map(|b| b / r.vertices as f64);
+            print!("[split {:.1} pos {:.1} conn {:.1} uv {:.1}] ", part[0], part[1], part[2], part[3]);
             print!("{} v={} waves={} levels={} bpv={:.2} comp={tc:.2?} dec={:.2?} |", a[1], r.vertices, r.waves, r.levels, data.len() as f64 * 8.0 / r.vertices as f64, t.elapsed());
             let reference = full.render_mesh().unwrap();
             let mut d = Decoder::new();
             d.push(&data);
             let mut last = None;
-            let mut rates = vec![1.0, 2.0, 4.0, 8.0, 12.0, 16.0].into_iter().peekable();
+            let mut rates = vec![0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 16.0].into_iter().peekable();
             while d.step().unwrap().is_some() {
                 let bpv = d.consumed() as f64 * 8.0 / r.vertices as f64;
                 while rates.next_if(|x| *x < bpv).is_some() {
                     let e: Option<GeometricError> = last.as_ref().and_then(|l| geometric_error(&reference, l));
-                    print!(" {:.1}", e.map_or(f32::NAN, |e| e.rms * 1e4));
+                    print!(" {:.1}/{:.1}%", e.map_or(f32::NAN, |e| e.rms * 1e4), last.as_ref().map_or(0.0, |l| error::turned_area(&reference, l) * 100.0));
                 }
                 last = d.render_mesh();
             }
@@ -133,7 +135,7 @@ fn main() {
             let image = |d: &Decoder| shade(&cams.rasterize(&d.render_mesh().unwrap()), &lumas(d), &texture_of);
             let refs: Vec<Reference> = image(&full).into_iter().map(Reference::new).collect();
             let mut out = a[1].clone();
-            for kb in [5, 10, 20, 40, 80, 160, 320] {
+            for kb in [1, 2, 5, 10, 20, 40, 80, 160, 320] {
                 let mut d = Decoder::new();
                 d.push(&data[..(kb * 1000).min(data.len())]);
                 while d.step().unwrap().is_some() {}

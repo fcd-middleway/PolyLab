@@ -159,7 +159,8 @@ export class CameraControls {
      * Handle key down event
      */
     private onKeyDown(event: KeyboardEvent): void {
-        if (!this.enabled) return;
+        // Keys pressed in a field are for that field
+        if (!this.enabled || (event.target as HTMLElement).closest?.('input:not([type=checkbox]), select, textarea')) return;
         
         // Prevent default browser behavior for camera control keys
         const controlKeys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
@@ -303,7 +304,8 @@ export class CameraControls {
      * Handle mouse wheel event (forward/backward movement)
      */
     private onWheel(event: WheelEvent): void {
-        if (!this.enabled) return;
+        // Elsewhere, the wheel scrolls the panels
+        if (!this.enabled || (event.target as HTMLElement).tagName !== 'CANVAS') return;
         
         event.preventDefault();
         

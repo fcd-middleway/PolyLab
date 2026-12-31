@@ -45,6 +45,10 @@ export class CompressionClient {
     open(bytes: Uint8Array) { return this.call<void>('open', [bytes]); }
     advance(received: number, maxPackets: number, maxMs: number) { return this.call<StreamState>('advance', [received, maxPackets, maxMs]); }
     seek(level: number) { return this.call<StreamState>('seek', [level]); }
+    /** Splits up to `n` vertices, stopping at the next level. */
+    expand(n: number) { return this.call<StreamState>('expand', [n]); }
+    /** Undoes up to `n` splits, stopping at the previous level. */
+    contract(n: number) { return this.call<StreamState>('contract', [n]); }
     levelWithAtMost(vertices: number) { return this.call<number>('levelWithAtMost', [vertices]); }
     /** `[rms, max]` as fractions of the diagonal, empty when it cannot be measured. */
     error() { return this.call<number[]>('error', []); }

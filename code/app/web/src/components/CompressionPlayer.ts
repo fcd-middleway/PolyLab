@@ -4,8 +4,8 @@ import { formatBytes } from '../utils/format';
 
 export interface PlayerCallbacks {
     onPlayPause: () => void;
-    /** Moves by that many levels of detail. */
-    onStep: (delta: number) => void;
+    /** Moves forward or back by one step, see `step`. */
+    onStep: (direction: 1 | -1) => void;
     /** Goes to an absolute level; Infinity is the full model. */
     onSeek: (level: number) => void;
 }
@@ -22,14 +22,23 @@ export class CompressionPlayer implements UIComponent {
         this.element.innerHTML = `
             <div class="player-row">
                 <button class="player-btn" id="player-start" title="Back to the base mesh">⏮</button>
-                <button class="player-btn" id="player-prev" title="Previous level">◀</button>
+                <button class="player-btn" id="player-prev" title="Step back">◀</button>
                 <button class="player-btn player-btn-main" id="player-play" title="Stream">▶</button>
-                <button class="player-btn" id="player-next" title="Next level">▶|</button>
+                <button class="player-btn" id="player-next" title="Step forward">▶|</button>
                 <button class="player-btn" id="player-end" title="Full model">⏭</button>
                 <div class="player-track">
                     <div class="player-received" id="player-received"></div>
                     <input type="range" id="player-level" min="0" max="1" value="0" step="1" aria-label="Level of detail" />
                 </div>
+                <label class="player-rate">Step
+                    <select id="player-step" class="batch-select">
+                        <option value="1">1 edge</option>
+                        <option value="10">10 edges</option>
+                        <option value="100">100 edges</option>
+                        <option value="1000">1,000 edges</option>
+                        <option value="level" selected>1 level</option>
+                    </select>
+                </label>
                 <label class="player-rate">Bandwidth
                     <select id="player-rate" class="batch-select">
                         <option value="10000">10 KB/s</option>
@@ -66,6 +75,12 @@ export class CompressionPlayer implements UIComponent {
         return Number((this.get('player-rate') as HTMLSelectElement).value);
     }
 
+    /** Edges expanded by one step, or a whole level of detail. */
+    get step(): number | 'level' {
+        const value = (this.get('player-step') as HTMLSelectElement).value;
+        return value === 'level' ? value : Number(value);
+    }
+
     hide(): void { this.element.style.display = 'none'; }
     show(): void { this.element.style.display = ''; }
 
@@ -87,7 +102,7 @@ export class CompressionPlayer implements UIComponent {
         }
         this.get('player-info').textContent = [
             `Level ${s.level}/${levels}`,
-            `Mesh ${s.meshDone}/${h.meshPackets}`,
+            `Mesh ${s.meshDone}/${h.meshPackets}${s.wave ? ` + ${s.wave[0].toLocaleString()} of ${s.wave[1].toLocaleString()} edges` : ''}`,
             ...(h.texturePackets ? [`Texture ${s.textureDone}/${h.texturePackets}`] : []),
             `${formatBytes(s.consumed)} of ${formatBytes(s.total)}`,
             `${s.vertices.toLocaleString()} of ${h.vertices.toLocaleString()} vertices`,

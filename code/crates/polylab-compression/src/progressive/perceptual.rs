@@ -124,27 +124,37 @@ pub fn shade(views: &[ViewBuffer], textures: &[Luma], texture_of: &[Option<usize
 
 const WEIGHTS: [f32; 5] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
 
+const RADIUS: usize = 5;
+const KERNEL: [f32; RADIUS + 1] = [0.2660, 0.2130, 0.1095, 0.0361, 0.0076, 0.0010];
+
+/// `out = Σ KERNEL[k] * (row(-k) + row(k))`, in a form that compilers turn into SIMD.
+fn convolve<'a>(out: &mut [f32], row: impl Fn(isize) -> &'a [f32]) {
+    let n = out.len();
+    let at = |k: isize| &row(k)[..n];
+    let (c, a1, b1, a2, b2) = (at(0), at(-1), at(1), at(-2), at(2));
+    let (a3, b3, a4, b4, a5, b5) = (at(-3), at(3), at(-4), at(4), at(-5), at(5));
+    for x in 0..n {
+        out[x] = KERNEL[0] * c[x]
+            + KERNEL[1] * (a1[x] + b1[x])
+            + KERNEL[2] * (a2[x] + b2[x])
+            + KERNEL[3] * (a3[x] + b3[x])
+            + KERNEL[4] * (a4[x] + b4[x])
+            + KERNEL[5] * (a5[x] + b5[x]);
+    }
+}
+
 fn blur(src: &[f32], n: usize) -> Vec<f32> {
-    const K: [f32; 6] = [0.2660, 0.2130, 0.1095, 0.0361, 0.0076, 0.0010];
     let mut tmp = vec![0.0; n * n];
     let mut out = vec![0.0; n * n];
-    for y in 0..n {
-        let row = &src[y * n..y * n + n];
-        for x in 0..n {
-            let mut s = K[0] * row[x];
-            for (k, w) in K.iter().enumerate().skip(1) {
-                s += w * (row[x.saturating_sub(k)] + row[(x + k).min(n - 1)]);
-            }
-            tmp[y * n + x] = s;
-        }
+    let mut padded = vec![0.0; n + 2 * RADIUS];
+    for (row, t) in src.chunks_exact(n).zip(tmp.chunks_exact_mut(n)) {
+        padded[..RADIUS].fill(row[0]);
+        padded[RADIUS..RADIUS + n].copy_from_slice(row);
+        padded[RADIUS + n..].fill(row[n - 1]);
+        convolve(t, |k| &padded[(RADIUS as isize + k) as usize..]);
     }
-    for y in 0..n {
-        for (k, w) in K.iter().enumerate() {
-            let (a, b) = (y.saturating_sub(k) * n, (y + k).min(n - 1) * n);
-            for x in 0..n {
-                out[y * n + x] += if k == 0 { w * tmp[a + x] } else { w * (tmp[a + x] + tmp[b + x]) };
-            }
-        }
+    for (y, o) in out.chunks_exact_mut(n).enumerate() {
+        convolve(o, |k| &tmp[(y as isize + k).clamp(0, n as isize - 1) as usize * n..]);
     }
     out
 }
@@ -191,10 +201,14 @@ impl Reference {
             let bb = blur(&img.iter().map(|v| v * v).collect::<Vec<_>>(), *n);
             let ab = blur(&img.iter().zip(a).map(|(x, y)| x * y).collect::<Vec<_>>(), *n);
             let (mut cs, mut full) = (0f64, 0f64);
-            for i in 0..n * n {
-                let c = (2.0 * (ab[i] - ma[i] * mb[i]) + C2) / (va[i] + bb[i] - mb[i] * mb[i] + C2);
-                cs += c as f64;
-                full += (c * (2.0 * ma[i] * mb[i] + C1) / (ma[i] * ma[i] + mb[i] * mb[i] + C1)) as f64;
+            for i in (0..n * n).step_by(8) {
+                // Eight pixels at a time. Every scale has a multiple of 8 pixels.
+                let of = |v: &[f32]| -> [f32; 8] { v[i..i + 8].try_into().unwrap() };
+                let (ma, mb, va, bb, ab) = (of(ma), of(&mb), of(va), of(&bb), of(&ab));
+                let c: [f32; 8] = std::array::from_fn(|k| (2.0 * (ab[k] - ma[k] * mb[k]) + C2) / (va[k] + bb[k] - mb[k] * mb[k] + C2));
+                let f: [f32; 8] = std::array::from_fn(|k| c[k] * (2.0 * ma[k] * mb[k] + C1) / (ma[k] * ma[k] + mb[k] * mb[k] + C1));
+                cs += c.iter().sum::<f32>() as f64;
+                full += f.iter().sum::<f32>() as f64;
             }
             let v = if k == WEIGHTS.len() - 1 { full } else { cs } / (n * n) as f64;
             score *= (v.max(0.0) as f32).powf(WEIGHTS[k]);

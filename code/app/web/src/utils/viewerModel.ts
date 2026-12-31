@@ -1,3 +1,4 @@
+import { SKELETON } from './compressionTypes';
 import type { MeshPart, TextureImage } from './compressionTypes';
 
 /** A model shown in the viewer as one mesh per texture. */
@@ -28,6 +29,7 @@ export class ViewerModel {
                 this.viewer.update_mesh_transform_matrix(id, this.offset, 0, 0, 0);
                 this.viewer.set_mesh_visibility(id, this.visible);
                 const image = this.images.get(part.texture);
+                if (part.texture === SKELETON) this.viewer.set_mesh_texture(id, 1, 1, new Uint8Array([230, 120, 40, 255]));
                 if (image) this.viewer.set_mesh_texture(id, image.width, image.height, image.rgba);
             }
         }

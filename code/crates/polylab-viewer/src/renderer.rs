@@ -4,10 +4,9 @@
 //! WebGPU initialization is delegated to `webgpu_context`.
 
 use wgpu;
-use wgpu::util::DeviceExt;
 use crate::constants;
 use crate::webgpu_context::WebGpuContext;
-use crate::mesh_gpu::MeshGPU;
+use crate::mesh_gpu::{create_buffer, MeshGPU};
 use crate::camera::Camera;
 use crate::light::DirectionalLight;
 use std::collections::HashMap;
@@ -53,7 +52,19 @@ struct MeshEntry {
     transform: Mat4,                    // Model transformation matrix
     model_buffer: wgpu::Buffer,         // GPU buffer for model matrix
     model_bind_group: wgpu::BindGroup,  // Bind group for model uniform
-    texture: Option<wgpu::BindGroup>,   // Drawn with the textured pipeline when set
+    texture: Option<MeshTexture>,   // Drawn with the textured pipeline when set
+}
+
+/// Texture of a mesh, freed as soon as it is replaced
+struct MeshTexture {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl Drop for MeshTexture {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
 }
 
 impl MeshEntry {
@@ -117,7 +128,7 @@ impl TexturedResources {
     }
 
     /// Uploads an image with its mipmaps
-    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, srgb: bool, width: u32, height: u32, rgba: &[u8]) -> wgpu::BindGroup {
+    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, srgb: bool, width: u32, height: u32, rgba: &[u8]) -> MeshTexture {
         assert_eq!(rgba.len(), (width * height * 4) as usize, "texture size mismatch");
         let levels = 32 - width.max(height).leading_zeros();
         let size = |level: u32| wgpu::Extent3d {
@@ -161,14 +172,15 @@ impl TexturedResources {
                 s,
             );
         }
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Mesh Texture Bind Group"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
-        })
+        });
+        MeshTexture { texture, bind_group }
     }
 }
 
@@ -451,7 +463,7 @@ impl Renderer {
     /// If a mesh with the same ID already exists, it will be replaced.
     /// Call this after parsing an OBJ file to display the loaded mesh.
     pub fn add_mesh(&mut self, id: String, mesh: polylab_core::Mesh) {
-        let gpu_mesh = MeshGPU::from_mesh(&self.context.device, &mesh);
+        let gpu_mesh = MeshGPU::from_mesh(&self.context.device, &self.context.queue, &mesh);
         
         // Create identity transform for new mesh (no translation/rotation/scale)
         let transform = Mat4::IDENTITY;
@@ -482,7 +494,7 @@ impl Renderer {
     pub fn set_textured_mesh(&mut self, id: &str, mesh: polylab_core::Mesh) {
         match self.meshes.get_mut(id).filter(|e| e.texture.is_some()) {
             Some(entry) => {
-                entry.gpu_mesh = MeshGPU::from_mesh(&self.context.device, &mesh);
+                entry.gpu_mesh = MeshGPU::from_mesh(&self.context.device, &self.context.queue, &mesh);
                 entry.cpu_mesh = mesh;
             }
             None => {
@@ -494,9 +506,9 @@ impl Renderer {
 
     /// Replace the texture of a mesh. `rgba` holds `width * height` pixels.
     pub fn set_mesh_texture(&mut self, id: &str, width: u32, height: u32, rgba: &[u8]) {
-        let bind_group = self.textured.upload(&self.context.device, &self.context.queue, self.context.config.format.is_srgb(), width, height, rgba);
+        let texture = self.textured.upload(&self.context.device, &self.context.queue, self.context.config.format.is_srgb(), width, height, rgba);
         if let Some(entry) = self.meshes.get_mut(id) {
-            entry.texture = Some(bind_group);
+            entry.texture = Some(texture);
         }
     }
 
@@ -509,7 +521,7 @@ impl Renderer {
                 // Bind per-mesh model matrix (group 1)
                 render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
                 if let Some(texture) = &entry.texture {
-                    render_pass.set_bind_group(2, texture, &[]);
+                    render_pass.set_bind_group(2, &texture.bind_group, &[]);
                 }
                 render_pass.set_vertex_buffer(0, entry.gpu_mesh.vertex_buffer.slice(..));
                 render_pass.set_index_buffer(entry.gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -798,18 +810,15 @@ impl Renderer {
                 // Bind per-mesh model matrix (group 1)
                 render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
                 
-                // Extract edges from faces - each triangle has 3 edges
-                let edges = self.extract_edges(&entry.cpu_mesh);
-                if !edges.is_empty() {
-                    // Create temporary edge buffer
-                    let edge_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Wireframe Edge Buffer"),
-                        contents: bytemuck::cast_slice(&edges),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                    
-                    render_pass.set_vertex_buffer(0, edge_buffer.slice(..));
-                    render_pass.draw(0..(edges.len() as u32), 0..1);
+                // Each triangle has 3 edges
+                let count = entry.cpu_mesh.faces.len() as u32 * 6;
+                if count > 0 {
+                    let edges = entry.gpu_mesh.edges.get_or_init(|| create_buffer(
+                        &self.context.device, &self.context.queue, "Wireframe Edge Buffer",
+                        bytemuck::cast_slice(&Self::extract_edges(&entry.cpu_mesh)), wgpu::BufferUsages::VERTEX,
+                    ));
+                    render_pass.set_vertex_buffer(0, edges.slice(..));
+                    render_pass.draw(0..count, 0..1);
                 }
             }
         }
@@ -848,20 +857,17 @@ impl Renderer {
                 // Bind per-mesh model matrix (group 1)
                 render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
                 
-                // Extract positions only
-                let positions: Vec<[f32; 3]> = entry.cpu_mesh.vertices.iter()
-                    .map(|v| [v.position.x, v.position.y, v.position.z])
-                    .collect();
-                
-                if !positions.is_empty() {
-                    let vertex_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Vertices Point Buffer"),
-                        contents: bytemuck::cast_slice(&positions),
-                        usage: wgpu::BufferUsages::VERTEX,
+                let count = entry.cpu_mesh.vertices.len() as u32;
+                if count > 0 {
+                    let points = entry.gpu_mesh.points.get_or_init(|| {
+                        let positions: Vec<[f32; 3]> = entry.cpu_mesh.vertices.iter().map(|v| v.position.to_array()).collect();
+                        create_buffer(
+                            &self.context.device, &self.context.queue, "Vertices Point Buffer",
+                            bytemuck::cast_slice(&positions), wgpu::BufferUsages::VERTEX,
+                        )
                     });
-                    
-                    render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                    render_pass.draw(0..(positions.len() as u32), 0..1);
+                    render_pass.set_vertex_buffer(0, points.slice(..));
+                    render_pass.draw(0..count, 0..1);
                 }
             }
         }
@@ -874,7 +880,7 @@ impl Renderer {
     }
 
     /// Extract edges from mesh faces for wireframe rendering
-    fn extract_edges(&self, mesh: &polylab_core::Mesh) -> Vec<[f32; 3]> {
+    fn extract_edges(mesh: &polylab_core::Mesh) -> Vec<[f32; 3]> {
         let mut edges = Vec::new();
         
         for face in &mesh.faces {

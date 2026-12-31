@@ -58,18 +58,14 @@ curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 # 1. Add WASM target
 rustup target add wasm32-unknown-unknown
 
-# 2. Build viewer to WASM
-cd code/crates/polylab-viewer
-wasm-pack build --target web --dev
-cd ../../..
-
-# 3. Launch web app
+# 2. Launch web app
 cd code/app/web
 npm install
+npm run build:wasm   # the Rust crates, to WASM
 npm run dev
 ```
 
-Open [http://localhost:5173](http://localhost:5173) - you should see a **colored triangle**! 🎉
+Open [http://localhost:5173](http://localhost:5173) - choose a project in the header. In **Mesh Compression**, click *Load example* then *Run All* to try the codec.
 
 ---
 

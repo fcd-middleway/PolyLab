@@ -138,6 +138,51 @@ impl RenderMesh {
         r
     }
 
+    /// What has no face, made visible: a small octahedron for each isolated vertex and a thin
+    /// prism for each edge without face. A base mesh is often made only of these.
+    /// `thickness` is relative to the diagonal of `frame`, a box in model units.
+    pub fn skeleton(m: &CodecMesh, q: &Quantizer, frame: [[f32; 3]; 2], thickness: f32) -> Self {
+        let at = |v: usize| Vec3::from_array(q.position(m.verts[v].pos));
+        let r = Vec3::from_array(frame[0]).distance(Vec3::from_array(frame[1])) * thickness;
+        let mut out = RenderMesh::default();
+        for (v, _) in m.verts.iter().enumerate().filter(|(_, x)| x.alive && x.faces.is_empty()) {
+            let p = at(v);
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+            let base = out.positions.len() as u32 / 3;
+            for (a, s) in axes.iter().flat_map(|a| [(a, 1.0), (a, -1.0)]) {
+                out.push(p + *a * s * r * 2.0, *a * s);
+            }
+            for i in 0..8u32 {
+                let (x, y, z) = (base + (i & 1), base + 2 + (i >> 1 & 1), base + 4 + (i >> 2));
+                out.indices.extend(if i.count_ones() % 2 == 0 { [x, y, z] } else { [x, z, y] });
+            }
+        }
+        for (v, vert) in m.verts.iter().enumerate().filter(|(_, x)| x.alive) {
+            for &w in vert.nbrs.iter().filter(|&&w| w as usize > v && m.edge_face_count(v as u32, w) == 0) {
+                let (a, b) = (at(v), at(w as usize));
+                let Some(dir) = (b - a).try_normalize() else { continue };
+                let (s, t) = dir.any_orthonormal_pair();
+                let base = out.positions.len() as u32 / 3;
+                for i in 0..3u32 {
+                    let (sin, cos) = (i as f32 * std::f32::consts::TAU / 3.0).sin_cos();
+                    let n = s * cos + t * sin;
+                    out.push(a + n * r, n);
+                    out.push(b + n * r, n);
+                    let (c, d) = (base + 2 * i, base + 2 * ((i + 1) % 3));
+                    out.indices.extend([c, d, c + 1, d, d + 1, c + 1]);
+                }
+            }
+        }
+        out.groups.push((0, 0, out.indices.len() as u32));
+        out
+    }
+
+    fn push(&mut self, position: Vec3, normal: Vec3) {
+        self.positions.extend(position.to_array());
+        self.normals.extend(normal.to_array());
+        self.uvs.extend([0.0; 2]);
+    }
+
     pub fn point(&self, i: u32) -> Vec3 {
         Vec3::from_slice(&self.positions[i as usize * 3..])
     }
@@ -149,6 +194,18 @@ impl RenderMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skeleton_shows_only_what_has_no_face() {
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nv 1 1 1\nf 1 2 3\nl 1 4\n";
+        let m = polylab_core::poly_mesh::PolyMesh::from_obj(obj).unwrap();
+        let (c, q, _) = CodecMesh::build(&m, 12, 12, true, false).unwrap();
+        let s = RenderMesh::skeleton(&c, &q, [[0.0; 3], [1.0; 3]], 0.01);
+        // At most the free end of the wire and the lone vertex are points (8 triangles each),
+        // and the wire is an edge (6).
+        assert_eq!(s.indices.len(), (2 * 8 + 6) * 3);
+        assert!(s.indices.iter().all(|&i| (i as usize) < s.positions.len() / 3));
+    }
 
     #[test]
     fn concave_polygons_keep_their_area() {

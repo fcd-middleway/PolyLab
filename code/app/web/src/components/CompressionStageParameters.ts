@@ -1,5 +1,7 @@
 import type { UIComponent } from '../types/ui.types';
 import type { CompressOptions } from '../utils/compressionTypes';
+import type { StoredFile } from '../utils/compressedLibrary';
+import { escapeHtml, formatBytes } from '../utils/format';
 
 export type ExportFormat = 'plyc' | 'obj';
 
@@ -10,10 +12,13 @@ export class CompressionStageParameters implements UIComponent {
     element: HTMLElement;
     private values = {
         positionBits: 12, uvBits: 12, metric: 'Combined', textureFloor: 4,
-        perceptual: true, linkComponents: false, exportFormat: 'plyc' as ExportFormat,
+        multiplex: 'Thesis' as CompressOptions['multiplex'], lossless: false, linkComponents: false, exportFormat: 'plyc' as ExportFormat,
     };
 
-    constructor() {
+    private stage = 'load';
+    private files: StoredFile[] = [];
+
+    constructor(private callbacks: { onOpenStored: (name: string) => void; onDeleteStored: (name: string) => void }) {
         this.element = document.createElement('div');
         this.element.className = 'compression-stage-parameters';
         // Values outlive the form, which is rebuilt each time a stage is shown.
@@ -26,12 +31,25 @@ export class CompressionStageParameters implements UIComponent {
             Object.assign(this.values, { [key]: value });
             const output = this.element.querySelector(`[data-output="${key}"]`);
             if (output) output.textContent = `${value} bits`;
+            // Lossless restores the exact coordinates and pixels: other settings follow.
+            if (key === 'lossless') this.showStage(this.stage);
+        });
+        this.element.addEventListener('click', (e) => {
+            const button = (e.target as HTMLElement).closest<HTMLElement>('[data-open], [data-delete]');
+            if (button?.dataset.open !== undefined) this.callbacks.onOpenStored(button.dataset.open);
+            else if (button?.dataset.delete !== undefined) this.callbacks.onDeleteStored(button.dataset.delete);
         });
     }
 
     get compressOptions(): CompressOptions {
         const { exportFormat: _, ...options } = this.values;
-        return options;
+        return options.lossless ? { ...options, textureFloor: 0 } : options;
+    }
+
+    /** Files listed in the load stage. */
+    setStoredFiles(files: StoredFile[]): void {
+        this.files = files;
+        if (this.stage === 'load') this.showStage('load');
     }
 
     get exportFormat(): ExportFormat {
@@ -42,17 +60,19 @@ export class CompressionStageParameters implements UIComponent {
      * Show parameters for a specific stage
      */
     showStage(stageId: string): void {
+        this.stage = stageId;
         const content: Record<string, () => string> = {
             load: () => this.section('📂 Load Mesh',
                 'Load a mesh to compress, or a compressed file to stream.', `
                 <div class="param-item"><label>Mesh:</label><span>OBJ, with its MTL and images</span></div>
                 <div class="param-item"><label>Compressed:</label><span>PLYC</span></div>`,
-                'Select or drop the OBJ, MTL and image files together to get the textures. Any surface works: polygons, holes, several parts, non-manifold edges.'),
+                'Select or drop the OBJ, MTL and image files together to get the textures. Any surface works: polygons, holes, several parts, non-manifold edges.') + this.storedFiles(),
             preprocess: () => this.section('🔍 Pre-process',
                 'Merges duplicated vertices, cleans degenerate faces and reports on the topology.', '',
                 'Non-manifold edges and isolated elements are kept: the codec handles them.'),
             compress: () => this.section('🗜️ Compress',
                 'Simplifies the mesh by waves of edge contractions and codes how to undo each of them.', `
+                ${this.toggle('lossless', 'Lossless: exact coordinates and pixels')}
                 ${this.bits('positionBits', 'Position precision')}
                 ${this.bits('uvBits', 'Texture coordinate precision')}
                 ${this.select('metric', 'Metric', [
@@ -60,12 +80,16 @@ export class CompressionStageParameters implements UIComponent {
                     ['Texture', 'Texture'], ['EdgeLength', 'Edge length']])}
                 ${this.select('textureFloor', 'Texture quality', [
                     ['0', 'Lossless'], ['3', 'Very high'], ['4', 'High'], ['5', 'Medium'], ['6', 'Low']])}
-                ${this.toggle('perceptual', 'Order data by visual gain')}
+                ${this.select('multiplex', 'Order of mesh and texture', [
+                    ['Thesis', 'Visual quality per byte (thesis)'], ['Gain', 'Visual gain per byte (experimental)'],
+                    ['Proportional', 'Even split (fastest)']])}
                 ${this.toggle('linkComponents', 'Link separate parts')}`,
-                'Positions and texture coordinates are rounded once to this precision. After that, the mesh is coded without loss.'),
+                this.values.lossless
+                    ? 'The last packet restores the original coordinates bit for bit. Levels before it use the precision above.'
+                    : 'Positions and texture coordinates are rounded to this precision. After that, the mesh is coded without loss.'),
             stream: () => this.section('📡 Stream',
                 'Decodes the compressed file as its bytes arrive, at the bandwidth chosen in the player.', '',
-                'Pause at any time, then move level by level. Use Compare in the toolbar to see the original next to it.'),
+                'Pause at any time, then step edge by edge, by 10, 100 or 1,000 edges, or level by level. Use Compare in the toolbar to see the original next to it.'),
             export: () => this.section('💾 Export', 'Downloads the result.', `
                 ${this.select('exportFormat', 'Format', [
                     ['plyc', 'Compressed file (.plyc)'], ['obj', 'Displayed level (.obj)']])}`,
@@ -84,6 +108,21 @@ export class CompressionStageParameters implements UIComponent {
             </div>`;
     }
 
+    private storedFiles(): string {
+        const rows = this.files.map((f) => `
+            <li>
+                <button class="stored-open" data-open="${escapeHtml(f.name)}" title="Stream this file">
+                    <span>📦 ${escapeHtml(f.name)}</span><span>${formatBytes(f.size)}</span>
+                </button>
+                <button class="stored-delete" data-delete="${escapeHtml(f.name)}" title="Delete ${escapeHtml(f.name)}">✕</button>
+            </li>`).join('');
+        return `
+            <div class="stage-params-section">
+                <h4>🗄️ Compressed files</h4>
+                ${rows ? `<ul class="stored-files">${rows}</ul>` : '<p class="param-description">The meshes you compress are kept here, in this browser.</p>'}
+            </div>`;
+    }
+
     private bits(key: 'positionBits' | 'uvBits', label: string): string {
         const value = this.values[key];
         return `
@@ -93,18 +132,19 @@ export class CompressionStageParameters implements UIComponent {
             </div>`;
     }
 
-    private select(key: 'metric' | 'textureFloor' | 'exportFormat', label: string, options: [string, string][]): string {
-        const value = String(this.values[key]);
+    private select(key: 'metric' | 'textureFloor' | 'exportFormat' | 'multiplex', label: string, options: [string, string][]): string {
+        const locked = key === 'textureFloor' && this.values.lossless;
+        const value = locked ? '0' : String(this.values[key]);
         return `
             <div class="param-item">
                 <label for="param-${key}">${label}:</label>
-                <select id="param-${key}" class="param-select" data-param="${key}">
+                <select id="param-${key}" class="param-select" data-param="${key}" ${locked ? 'disabled' : ''}>
                     ${options.map(([v, text]) => `<option value="${v}" ${v === value ? 'selected' : ''}>${text}</option>`).join('')}
                 </select>
             </div>`;
     }
 
-    private toggle(key: 'perceptual' | 'linkComponents', label: string): string {
+    private toggle(key: 'lossless' | 'linkComponents', label: string): string {
         return `
             <label class="param-item param-check">
                 <input type="checkbox" data-param="${key}" ${this.values[key] ? 'checked' : ''} /> ${label}

@@ -115,8 +115,8 @@ See: `docs/TERRAIN/` for implementation details
 
 ---
 
-### 4. **Progressive 3D Mesh Compression** 💡 PLANNED
-**Status**: Not started - long-term main project
+### 4. **Progressive 3D Mesh Compression** 🚧 IN PROGRESS
+**Status**: Compression, streaming player, textures and lossless mode work. See `docs/COMPRESSION/STATUS.md`
 
 **Goal**: Implement progressive mesh compression algorithm from PhD research
 
@@ -125,8 +125,6 @@ See: `docs/TERRAIN/` for implementation details
 - Edge collapse simplification
 - Incremental reconstruction
 - Texture compression integration
-
-**Why later**: Requires solid foundation (viewer, data structures, UI). Will build on top of completed projects.
 
 See: `docs/COMPRESSION/` for theory and architecture
 

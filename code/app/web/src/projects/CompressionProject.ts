@@ -25,6 +25,7 @@ import { CompressionPlayer } from '../components/CompressionPlayer';
 import { CompressionStageParameters } from '../components/CompressionStageParameters';
 import { CompressionClient } from '../utils/compressionClient';
 import type { CompressionReport, LoadedSource, StreamState } from '../utils/compressionTypes';
+import { deleteFile, listFiles, readFile, saveFile } from '../utils/compressedLibrary';
 import { ViewerModel } from '../utils/viewerModel';
 import { escapeHtml, formatBytes } from '../utils/format';
 import { meshLogger } from '../utils/logger';
@@ -74,6 +75,9 @@ export class CompressionProject extends BaseProject {
     private seekTarget: number | null = null;
     private seeking: Promise<void> | null = null;
     private errorTimer = 0;
+    private stepping = false;
+    private statsTime = 0;
+    private partsOpen = false;
 
     getId(): string {
         return 'compression';
@@ -134,13 +138,23 @@ export class CompressionProject extends BaseProject {
         this.detailsPanel = detailsPanel;
         this.statusBar = statusBar;
 
-        this.parameters = new CompressionStageParameters();
+        this.parameters = new CompressionStageParameters({
+            onOpenStored: (name) => { void this.openStored(name); },
+            onDeleteStored: (name) => { void deleteFile(name).then(() => this.refreshLibrary()); }
+        });
         this.parameters.showStage('load');
         this.statsElement.className = 'compression-stats-container';
+        this.statsElement.addEventListener('click', (e) => {
+            const button = (e.target as HTMLElement).closest<HTMLElement>('[data-part]');
+            if (button) this.framePart(Number(button.dataset.part));
+        });
+        this.statsElement.addEventListener('toggle', (e) => {
+            this.partsOpen = (e.target as HTMLDetailsElement).open;
+        }, true);
 
         this.player = new CompressionPlayer({
             onPlayPause: () => { void (this.playing ? this.stop() : this.play()); },
-            onStep: (delta) => { void this.seek((this.seekTarget ?? this.stream?.level ?? 0) + delta); },
+            onStep: (direction) => { void this.step(direction); },
             onSeek: (level) => { void this.seek(level); }
         });
 
@@ -182,6 +196,7 @@ export class CompressionProject extends BaseProject {
 
     onActivate(): void {
         this.setStatus('📦 Mesh Compression - Load a mesh or a compressed file');
+        void this.refreshLibrary();
 
         // The banner container is shared with Perlin
         const container = document.getElementById('terrain-banner-container');
@@ -253,6 +268,23 @@ export class CompressionProject extends BaseProject {
         }
     }
 
+    private async refreshLibrary(): Promise<void> {
+        try {
+            this.parameters?.setStoredFiles(await listFiles());
+        } catch (error) {
+            meshLogger.warn('Compressed files are not available', { error: messageOf(error) });
+        }
+    }
+
+    private async openStored(name: string): Promise<void> {
+        try {
+            await this.openFiles([await readFile(name)]);
+            if (this.file) this.setStatus(`📡 Streaming ${name}`);
+        } catch (error) {
+            this.setStatus(`❌ ${messageOf(error)}`);
+        }
+    }
+
     private async openCompressed(name: string, bytes: Uint8Array): Promise<void> {
         await this.client!.open(bytes);
         this.file = { name, bytes };
@@ -317,7 +349,9 @@ export class CompressionProject extends BaseProject {
             },
             preprocess: async () => {
                 const { info } = this.requireSource();
-                this.setStatus(`✅ ${info.components} part(s), ${info.mergedVertices} merged vertices, ${info.complexEdges} non-manifold edges`);
+                const kinds = ([['Closed', 'closed'], ['Bordered', 'with borders'], ['NonManifold', 'non-manifold'], ['Wire', 'without faces']] as const)
+                    .filter(([key]) => info.kinds[key]).map(([key, label]) => `${info.kinds[key]} ${label}`);
+                this.setStatus(`✅ ${info.components} part${info.components > 1 ? 's' : ''}: ${kinds.join(', ')}`);
             },
             compress: () => this.compress(),
             stream: async () => {
@@ -350,7 +384,7 @@ export class CompressionProject extends BaseProject {
         const source = this.requireSource();
         const start = performance.now();
         const labels: Record<string, string> = {
-            preprocess: 'Preparing', simplify: 'Simplifying and coding', texture: 'Coding textures', multiplex: 'Ordering by visual gain'
+            preprocess: 'Preparing', simplify: 'Simplifying and coding', texture: 'Coding textures', encode: 'Coding the mesh', multiplex: 'Interleaving mesh and texture'
         };
         this.setStatus('🗜️ Compressing...');
         const { bytes, ...report } = await this.client!.compress(this.parameters!.compressOptions, (stage, fraction) => {
@@ -358,7 +392,11 @@ export class CompressionProject extends BaseProject {
             this.setStatus(`🗜️ ${labels[stage] ?? stage}... ${Math.round(fraction * 100)}%`);
         });
         const seconds = ((performance.now() - start) / 1000).toFixed(1);
-        await this.openCompressed(source.name.replace(/\.obj$/i, '') + '.plyc', bytes);
+        const name = source.name.replace(/\.obj$/i, '') + '.plyc';
+        // A full or blocked storage must not lose the result.
+        await saveFile(name, bytes).then(() => this.refreshLibrary())
+            .catch((error) => meshLogger.warn('The compressed file was not stored', { error: messageOf(error) }));
+        await this.openCompressed(name, bytes);
         this.report = report;
         this.show(await this.client!.seek(Infinity));
         this.applyViewMode();
@@ -456,6 +494,29 @@ export class CompressionProject extends BaseProject {
         await this.seeking;
     }
 
+    /** One step of the player: some edges, or a whole level. */
+    private async step(direction: 1 | -1): Promise<void> {
+        if (!this.stream || this.busy) return;
+        const step = this.player!.step;
+        if (step === 'level') {
+            // From the middle of a level, going back returns to its start.
+            const from = this.seekTarget ?? this.stream.level;
+            await this.seek(this.stream.wave && direction < 0 ? from : from + direction);
+            return;
+        }
+        await this.stop();
+        if (this.stepping) return;
+        this.stepping = true;
+        try {
+            this.show(await (direction > 0 ? this.client!.expand(step) : this.client!.contract(step)));
+        } catch (error) {
+            this.setStatus(`❌ ${messageOf(error)}`);
+        } finally {
+            this.stepping = false;
+            this.settled();
+        }
+    }
+
     /** Next coarser level that removes at least 10% of the vertices. */
     private async simplify(): Promise<void> {
         if (!this.file) {
@@ -480,7 +541,8 @@ export class CompressionProject extends BaseProject {
         if (state.parts) this.decoded!.setParts(state.parts);
         this.player!.update(state);
         this.statusBar?.updateStats({ vertices: state.vertices, triangles: state.faces });
-        if (previous?.level !== state.level) this.error = [];
+        if (previous?.level !== state.level || previous.vertices !== state.vertices) this.error = [];
+        if (performance.now() - this.statsTime > 250) this.renderStats();
     }
 
     /** Once the display stops changing. */
@@ -495,9 +557,9 @@ export class CompressionProject extends BaseProject {
         if (!this.source || !this.stream) return;
         this.errorTimer = window.setTimeout(async () => {
             if (this.playing || this.seeking || this.busy || !this.source || !this.stream) return;
-            const level = this.stream.level;
+            const { level, vertices } = this.stream;
             const error = await this.client!.error().catch(() => []);
-            if (this.stream?.level === level) {
+            if (this.stream?.level === level && this.stream.vertices === vertices) {
                 this.error = error;
                 this.renderStats();
             }
@@ -527,7 +589,7 @@ export class CompressionProject extends BaseProject {
 
     private applyViewMode(): void {
         const both = this.showsOriginal && this.showsDecoded;
-        const shift = both ? this.modelSize[0] * 0.55 + 0.05 : 0;
+        const shift = both ? this.compareShift : 0;
         this.original!.setOffset(-shift);
         this.decoded!.setOffset(shift);
         this.original!.setVisible(this.showsOriginal);
@@ -547,11 +609,24 @@ export class CompressionProject extends BaseProject {
         if (this.source || this.file) this.viewer.center_on_box(-w, -y, -z, w, y, z);
     }
 
+    private framePart(index: number): void {
+        const part = this.source?.info.parts[index];
+        if (!part) return;
+        const [a, b] = [part.from, part.to];
+        const shift = this.showsOriginal && this.showsDecoded ? -this.compareShift : 0;
+        this.viewer.center_on_box(a[0] + shift, a[1], a[2], b[0] + shift, b[1], b[2]);
+    }
+
+    private get compareShift(): number {
+        return this.modelSize[0] * 0.55 + 0.05;
+    }
+
     private setStatus(status: string): void {
         this.statusBar?.updateStats({ status });
     }
 
     private renderStats(): void {
+        this.statsTime = performance.now();
         const sections: string[] = [];
         const add = (title: string, rows: [string, string][]) => sections.push(`
             <div class="stats-section"><h5>${title}</h5>
@@ -594,7 +669,29 @@ export class CompressionProject extends BaseProject {
                 ] as [string, string][] : [])
             ]);
         }
+        if (this.source && this.source.info.parts.length > 0) sections.push(this.partsSection());
         this.statsElement.innerHTML = sections.length ? `<div class="compression-stats">${sections.join('')}</div>` : '';
+    }
+
+    /** Connected components, as sub-meshes. A click frames one of them. */
+    private partsSection(): string {
+        const { parts, components } = this.source!.info;
+        const labels = { closed: 'Closed', bordered: 'With borders', nonManifold: 'Non-manifold', wire: 'No faces' };
+        const rows = parts.map((p, i) => {
+            const details = [
+                `${p.vertices.toLocaleString()} vertices`,
+                ...(p.holes ? [`${p.holes} hole${p.holes > 1 ? 's' : ''}`] : []),
+                ...(p.genus ? [`genus ${p.genus}`] : []),
+                ...(p.complexEdges ? [`${p.complexEdges} complex edges`] : []),
+                ...(p.complexVertices ? [`${p.complexVertices} complex vertices`] : []),
+                ...(p.flippedEdges ? ['mixed orientation'] : [])
+            ];
+            return `<li><button data-part="${i}" title="Look at this part">
+                <span>#${i + 1} ${labels[p.kind]}</span><span>${details.join(' · ')}</span></button></li>`;
+        }).join('');
+        const more = components > parts.length ? `<p>${(components - parts.length).toLocaleString()} smaller parts not listed</p>` : '';
+        return `<details class="stats-section stats-parts" ${this.partsOpen ? 'open' : ''}>
+            <summary>Sub-meshes (${components.toLocaleString()})</summary><ul>${rows}</ul>${more}</details>`;
     }
 
     // ========================

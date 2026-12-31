@@ -2,7 +2,7 @@
 //! takes from a fraction of a second to a minute.
 
 use super::*;
-use crate::progressive::mesh::CodecMesh;
+use crate::progressive::{mesh::CodecMesh, topology::{analyse, Component}};
 use polylab_core::poly_mesh::{parse_mtl_diffuse, PolyMesh};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -12,7 +12,8 @@ fn js_err(e: impl ToString) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 fn to_js<T: Serialize>(v: &T) -> Js<JsValue> {
-    serde_wasm_bindgen::to_value(v).map_err(js_err)
+    // Maps and flattened structures become plain objects.
+    v.serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true)).map_err(js_err)
 }
 
 /// Triangle buffers ready for the GPU.
@@ -83,6 +84,21 @@ struct SourceInfo {
     border_edges: usize,
     complex_edges: usize,
     isolated_edges: usize,
+    /// Connected components, the largest first (at most `MAX_LISTED`).
+    parts: Vec<Part>,
+    /// Number of components of each kind.
+    kinds: std::collections::BTreeMap<String, usize>,
+}
+
+const MAX_LISTED: usize = 200;
+
+#[derive(Serialize)]
+struct Part {
+    #[serde(flatten)]
+    component: Component,
+    /// Box in model units.
+    from: [f32; 3],
+    to: [f32; 3],
 }
 
 #[derive(Deserialize)]
@@ -94,7 +110,10 @@ struct JsOptions {
     alpha: f32,
     texture_floor: u8,
     link_components: bool,
-    perceptual: bool,
+    lossless: bool,
+    /// Thesis, Gain or Proportional.
+    multiplex: String,
+    views: usize,
 }
 
 impl Default for JsOptions {
@@ -107,7 +126,9 @@ impl Default for JsOptions {
             alpha: o.alpha,
             texture_floor: o.texture_floor,
             link_components: false,
-            perceptual: true,
+            lossless: false,
+            multiplex: "Thesis".into(),
+            views: 12,
         }
     }
 }
@@ -144,7 +165,12 @@ impl CompressionSource {
 
     /// Topology report, as computed by the preprocessing.
     pub fn info(&self) -> Js<JsValue> {
-        let (c, _, r) = CodecMesh::build(&self.mesh, 20, 20, true, false).map_err(js_err)?;
+        let (c, q, r) = CodecMesh::build(&self.mesh, 20, 20, true, false).map_err(js_err)?;
+        let (components, _) = analyse(&c);
+        let mut kinds = std::collections::BTreeMap::new();
+        for k in &components {
+            *kinds.entry(format!("{:?}", k.kind)).or_insert(0) += 1;
+        }
         let mut degree = [0usize; 3];
         for f in 0..self.mesh.num_faces() {
             degree[self.mesh.face(f).len().min(5) - 3] += 1;
@@ -166,6 +192,10 @@ impl CompressionSource {
             border_edges: r.border_edges,
             complex_edges: r.complex_edges,
             isolated_edges: r.isolated_edges,
+            kinds,
+            parts: components.into_iter().take(MAX_LISTED)
+                .map(|c| Part { from: q.position(c.min), to: q.position(c.max), component: c })
+                .collect(),
         })
     }
 
@@ -210,7 +240,13 @@ impl CompressionSource {
             alpha: o.alpha.clamp(0.0, 1.0),
             texture_floor: o.texture_floor,
             link_components: o.link_components,
-            perceptual: o.perceptual,
+            lossless: o.lossless,
+            multiplex: match o.multiplex.as_str() {
+                "Thesis" => Multiplex::Thesis { views: o.views },
+                "Gain" => Multiplex::Gain { views: o.views },
+                "Proportional" => Multiplex::Proportional,
+                other => return Err(js_err(format!("Unknown packet order: {other}"))),
+            },
             ..Default::default()
         };
         let (bytes, r) = compress(&self.mesh, &self.textures, &opt, &mut |stage, f| {
@@ -248,6 +284,8 @@ struct JsHeader {
     vertices: usize,
     faces: usize,
     mesh_packets: usize,
+    waves: usize,
+    lossless: bool,
     texture_packets: usize,
     position_bits: u8,
     uv_bits: u8,
@@ -278,12 +316,24 @@ impl StreamDecoder {
     /// Applies one packet. Returns -3 if it has not arrived (or at the end), -2 for the
     /// header, -1 for a mesh refinement, or the number of the refined texture.
     pub fn step(&mut self) -> Js<i32> {
-        Ok(match self.0.step().map_err(js_err)? {
+        self.expand(usize::MAX)
+    }
+    /// Same, but splits at most `max` vertices of a wave.
+    pub fn expand(&mut self, max: usize) -> Js<i32> {
+        Ok(match self.0.expand(max.max(1)).map_err(js_err)? {
             None => -3,
             Some(Event::Header) => -2,
             Some(Event::Mesh) => -1,
             Some(Event::Texture(t)) => t as i32,
         })
+    }
+    /// Vertices split and to split in the wave being applied, or nothing between two waves.
+    pub fn wave_progress(&self) -> Vec<u32> {
+        self.0.wave_progress().map_or(vec![], |(a, b)| vec![a as u32, b as u32])
+    }
+    /// Independent copy, to come back to this point later.
+    pub fn snapshot(&self) -> StreamDecoder {
+        Self(self.0.clone())
     }
     pub fn header(&self) -> Js<JsValue> {
         let Some(h) = self.0.header() else { return Ok(JsValue::NULL) };
@@ -291,6 +341,8 @@ impl StreamDecoder {
             vertices: h.vertices,
             faces: h.faces,
             mesh_packets: h.mesh_packets,
+            waves: h.waves(),
+            lossless: h.lossless,
             texture_packets: h.texture_packets,
             position_bits: h.position_bits,
             uv_bits: h.uv_bits,
@@ -327,6 +379,12 @@ impl StreamDecoder {
     }
     pub fn buffers(&self) -> Option<MeshBuffers> {
         self.0.render_mesh().map(MeshBuffers)
+    }
+    /// Isolated vertices and edges without face, as small solids.
+    pub fn skeleton(&self, thickness: f32) -> Option<MeshBuffers> {
+        let h = self.0.header()?;
+        let frame = [h.quantizer.position([0; 3]), h.quantizer.position(h.extent.map(|v| v as i32))];
+        Some(MeshBuffers(RenderMesh::skeleton(self.0.mesh()?, &h.quantizer, frame, thickness)))
     }
     /// The current level as OBJ text.
     pub fn to_obj(&self, material_lib: &str) -> String {

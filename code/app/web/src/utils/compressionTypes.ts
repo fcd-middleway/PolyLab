@@ -26,6 +26,19 @@ export interface SourceInfo {
     components: number;
     mergedVertices: number; removedFaces: number; splitFaces: number;
     borderEdges: number; complexEdges: number; isolatedEdges: number;
+    /** Largest connected components, as sub-meshes. */
+    parts: MeshComponent[];
+    kinds: Record<'Closed' | 'Bordered' | 'NonManifold' | 'Wire', number>;
+}
+
+export interface MeshComponent {
+    kind: 'closed' | 'bordered' | 'nonManifold' | 'wire';
+    vertices: number; edges: number; faces: number;
+    holes: number; complexEdges: number; complexVertices: number;
+    genus: number | null;
+    flippedEdges: number;
+    /** Box in display coordinates. */
+    from: number[]; to: number[];
 }
 
 export interface LoadedSource {
@@ -44,7 +57,9 @@ export interface CompressOptions {
     metric: string;
     textureFloor: number;
     linkComponents: boolean;
-    perceptual: boolean;
+    lossless: boolean;
+    /** Interleaving of mesh and texture packets. */
+    multiplex: 'Thesis' | 'Gain' | 'Proportional';
 }
 
 export interface CompressionReport {
@@ -54,7 +69,8 @@ export interface CompressionReport {
 
 export interface StreamHeader {
     vertices: number; faces: number;
-    meshPackets: number; texturePackets: number;
+    meshPackets: number; waves: number; texturePackets: number;
+    lossless: boolean;
     positionBits: number; uvBits: number; hasUv: boolean;
     min: number[]; max: number[];
     textures: string[];
@@ -68,6 +84,8 @@ export interface StreamState {
     total: number; received: number; consumed: number;
     /** Number of packets applied: meshDone + textureDone. */
     level: number; meshDone: number; textureDone: number;
+    /** Vertices split and to split in the current wave, or null between two waves. */
+    wave: [number, number] | null;
     finished: boolean;
     vertices: number; faces: number;
     /** Null when the geometry did not change. */
@@ -75,3 +93,6 @@ export interface StreamState {
     /** Only the textures that changed. */
     textures: TextureImage[];
 }
+
+/** Texture number of the solids that show isolated vertices and edges without face. */
+export const SKELETON = -2;

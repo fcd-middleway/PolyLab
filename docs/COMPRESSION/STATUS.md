@@ -130,9 +130,8 @@ Le raffinement est mieux réparti, mais le fichier grossit de 27 %. Trouver un m
 
 - **Niveaux de détail** : les vagues de la thèse sont inchangées, mais regroupées en niveaux. Un niveau se termine quand les données lues ont augmenté de moitié, soit 20 niveaux au lieu de plus de 100 pour le Dragon.
 
-- **Texture** : même principe que le JPEG 2000 de la thèse (ondelettes, plans de bits), mais avec un codec écrit pour le module. Il ne garde que l'ondelette entière 5/3, qui permet le sans perte, et son propre découpage en paquets.
+- **Texture** : ondelettes entières 5/3 et plans de bits, avec un codec écrit pour le module, ce qui permet le sans perte. La section 3.8 de la thèse découpe un JPEG progressif en une trentaine de paquets ; le résumé de la section 3.1 cite JPEG 2000.
 - **Codage entropique** : codeur arithmétique binaire adaptatif, qui apprend plus vite en début de fichier.
-- **Coordonnées de texture d'un nouveau triangle** : prédites en supposant qu'il a la même forme dans la texture que dans l'espace.
 - **Métrique géométrique** : distance de Hausdorff échantillonnée sur les sommets voisins de l'arête.
 - **Contractions qui retournent une face** : repoussées en dernier recours (piste donnée en section 3.6). La face est comparée à l'orientation de la surface d'origine, et pas seulement à l'étape précédente. Ces contractions ne comptent pas dans le poids moyen qui fixe la taille des vagues.
 - **Multiplexage** : 12 points de vue par défaut pour la mesure MS-SSIM. Sur Wall-E, 4 et 42 vues donnent la même qualité à débit égal.

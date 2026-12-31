@@ -12,27 +12,34 @@
 pub struct Prob {
     fast: u16,
     slow: u16,
+    /// Bits seen, up to 64: the first ones count more.
+    seen: u8,
 }
 
 impl Default for Prob {
     fn default() -> Self {
-        Self { fast: 1 << 15, slow: 1 << 15 }
+        Self { fast: 1 << 15, slow: 1 << 15, seen: 0 }
     }
 }
 
 impl Prob {
+    const STEADY: u8 = 64;
     #[inline]
     fn p0(self) -> u32 {
         ((self.fast as u32 + self.slow as u32) >> 1).clamp(48, 65536 - 48)
     }
     #[inline]
     fn update(&mut self, bit: bool) {
+        // 1 for the first bits, 7 from the 64th.
+        let slow = 8 - (self.seen | 1).leading_zeros();
+        let fast = slow.min(4);
+        self.seen = (self.seen + 1).min(Self::STEADY);
         if bit {
-            self.fast -= self.fast >> 4;
-            self.slow -= self.slow >> 7;
+            self.fast -= self.fast >> fast;
+            self.slow -= self.slow >> slow;
         } else {
-            self.fast += (65535 - self.fast) >> 4;
-            self.slow += (65535 - self.slow) >> 7;
+            self.fast += (65535 - self.fast) >> fast;
+            self.slow += (65535 - self.slow) >> slow;
         }
     }
 }
@@ -232,6 +239,8 @@ pub struct DecoderState {
     pub pos: usize,
     range: u32,
     code: u32,
+    /// Up to version 2 of the format, the first bits did not count more than the others.
+    steady: bool,
 }
 
 pub struct BinaryDecoder<'a> {
@@ -241,7 +250,10 @@ pub struct BinaryDecoder<'a> {
 
 impl<'a> BinaryDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        let mut d = Self { data, state: DecoderState { pos: 0, range: u32::MAX, code: 0 } };
+        Self::with_steady(data, false)
+    }
+    pub fn with_steady(data: &'a [u8], steady: bool) -> Self {
+        let mut d = Self { data, state: DecoderState { pos: 0, range: u32::MAX, code: 0, steady } };
         for _ in 0..4 {
             d.state.code = d.state.code << 8 | d.next();
         }
@@ -277,6 +289,9 @@ impl Coder for BinaryDecoder<'_> {
             self.state.range -= bound;
         } else {
             self.state.range = bound;
+        }
+        if self.state.steady {
+            p.seen = Prob::STEADY;
         }
         p.update(bit);
         while self.state.range < TOP {

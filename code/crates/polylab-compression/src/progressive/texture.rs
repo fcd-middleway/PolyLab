@@ -360,9 +360,10 @@ impl TextureState {
         if ok { Ok(Self::empty(info)) } else { Err("Corrupt compressed file (invalid texture)".into()) }
     }
 
-    pub fn decode_packet(&mut self, data: &[u8]) -> Result<(), String> {
+    /// `old` for files up to version 2.
+    pub fn decode_packet(&mut self, data: &[u8], old: bool) -> Result<(), String> {
         let (&units, rest) = data.split_first().ok_or("Corrupt compressed file (empty texture packet)")?;
-        let mut d = BinaryDecoder::new(rest);
+        let mut d = BinaryDecoder::with_steady(rest, old);
         for _ in 0..units {
             self.code_unit(&mut d, None);
             if d.overrun() {
@@ -446,7 +447,7 @@ mod tests {
                 let s = TextureState::from_rgba(w as u32, h as u32, &img, 0).unwrap();
                 let packets = TextureState::encode(&s);
                 let mut d = TextureState::decoder(s.info).unwrap();
-                packets.iter().for_each(|p| d.decode_packet(p).unwrap());
+                packets.iter().for_each(|p| d.decode_packet(p, false).unwrap());
                 assert!(d.finished());
                 let (ow, oh, out) = d.to_rgba(u32::MAX);
                 assert_eq!((ow as usize, oh as usize), (w, h));
@@ -464,7 +465,7 @@ mod tests {
         let mut d = TextureState::decoder(s.info).unwrap();
         let (mut last, mut total) = (0.0, 0);
         for p in &packets {
-            d.decode_packet(p).unwrap();
+            d.decode_packet(p, false).unwrap();
             total += p.len();
             let (ow, oh, out) = d.to_rgba(u32::MAX);
             if (ow as usize, oh as usize) != (w, h) {

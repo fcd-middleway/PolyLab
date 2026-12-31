@@ -32,6 +32,7 @@ pub struct Model {
     uv_fix: Vec<Prob>,
     uv_pick: Vec<Prob>,
     uv_new: Vec<IntModel>,
+    uv_size: UvSize,
 }
 
 impl Default for Model {
@@ -46,14 +47,84 @@ impl Default for Model {
             tri_count: p(3 * 4),
             tri_turn: p(3),
             tri_material: Prob::default(),
-            uv_split: p(3 * 3),
-            uv_delta: vec![IntModel::default(); 3 * 2],
+            uv_split: p(3 * 3 * 3),
+            uv_delta: vec![IntModel::default(); 3 * 2 * UvSize::BINS],
             uv_escape: Prob::default(),
             uv_fix: p(2),
-            uv_pick: p(3 * 5),
-            uv_new: vec![IntModel::default(); 2],
+            uv_pick: p((3 + 3 * 3 * 3 * 2) * 5),
+            uv_new: vec![IntModel::default(); 2 * 2 * UvSize::BINS],
+            uv_size: UvSize::default(),
         }
     }
+}
+
+/// What the triangles coded so far tell about texture coordinates: length compared with 3D, and
+/// which side they show.
+#[derive(Clone, Copy, Debug, Default)]
+struct UvSize {
+    texture: f64,
+    space: f64,
+    front: f64,
+}
+
+impl UvSize {
+    const BINS: usize = 20;
+    /// Number of bits of the texture length expected for a 3D length.
+    fn bin(&self, length: f64) -> usize {
+        if self.space <= 0.0 {
+            return Self::BINS - 1;
+        }
+        let l = (self.texture / self.space * length).min(1e9) as u32;
+        (32 - l.leading_zeros() as usize).min(Self::BINS - 2)
+    }
+    /// Learns from a triangle, given its corners in the direction of the face.
+    fn learn(&mut self, p: [V3; 3], uv: [Uv; 3]) {
+        // Recent triangles count more.
+        const FADE: f64 = 0.99;
+        let (mut texture, mut space) = (0.0, 0.0);
+        for i in 0..3 {
+            let (j, e) = ((i + 1) % 3, vsub3(p[(i + 1) % 3], p[i]));
+            let t = uv_sub(uv[j], uv[i]);
+            texture += (t[0] * t[0] + t[1] * t[1]).sqrt();
+            space += dot(e, e).sqrt();
+        }
+        self.texture = self.texture * FADE + texture;
+        self.space = self.space * FADE + space;
+        self.front = self.front * FADE + uv_area(&uv).signum();
+    }
+}
+
+fn vsub3(a: V3, b: V3) -> V3 {
+    std::array::from_fn(|k| a[k] - b[k])
+}
+fn uv_sub(a: Uv, b: Uv) -> [f64; 2] {
+    std::array::from_fn(|k| a[k] as f64 - b[k] as f64)
+}
+/// Twice the signed area of a polygon in the texture.
+fn uv_area(uv: &[Uv]) -> f64 {
+    (1..uv.len() - 1).map(|i| {
+        let (a, b) = (uv_sub(uv[i], uv[0]), uv_sub(uv[i + 1], uv[0]));
+        a[0] * b[1] - a[1] * b[0]
+    }).sum()
+}
+
+/// Texture value of the third corner of a triangle, knowing two of them: the triangle is
+/// supposed to have the same shape in the texture. `side` is 1 or -1.
+fn third_uv([a, b, c]: [V3; 3], ua: Uv, ub: Uv, side: f64) -> Uv {
+    let (e, f) = (vsub3(b, a), vsub3(c, a));
+    let l = dot(e, e);
+    if l <= 0.0 {
+        return ua;
+    }
+    let along = dot(e, f) / l;
+    let n = cross(e, f);
+    let across = side * dot(n, n).sqrt() / l;
+    let t = uv_sub(ub, ua);
+    let limit = (1 << 24) as f64;
+    [
+        (ua[0] as f64 + along * t[0] - across * t[1]).round().clamp(-limit, limit) as i32,
+        (ua[1] as f64 + along * t[1] + across * t[0]).round().clamp(-limit, limit) as i32,
+    ]
 }
 
 /// What the bits of a wave describe: which vertices are split, positions, edges and faces,
@@ -68,6 +139,10 @@ const TEXCOORDS: usize = 3;
 pub struct Shape {
     pub has_uv: bool,
     pub num_materials: u32,
+    /// Bits of a texture coordinate.
+    pub uv_bits: u32,
+    /// Up to version 2 of the format, the texture coordinates of new triangles were not predicted.
+    pub old: bool,
 }
 
 /// Encoder only: links the decoder's numbering to the encoder's records.
@@ -364,6 +439,60 @@ fn code_uv<C: Coder>(c: &mut C, model: &mut Model, slot: usize, list: &[Uv], tar
     })
 }
 
+/// Texture coordinates of the new triangle `s0 s1 w`, placed at `at`. First, which corners reuse a
+/// known value; then the others, each predicted from the corners already known. `next` is the
+/// area, in the texture, of the face next to this one, and `near` how many of the values listed
+/// for each corner come from such faces.
+#[allow(clippy::too_many_arguments)]
+fn code_triangle_uv<C: Coder>(
+    c: &mut C, model: &mut Model, lists: &[SmallVec<[Uv; 8]>; 3], at: [V3; 3], forward: bool, next: Option<f64>, near: [usize; 3], uv_bits: u32, target: [Uv; 3],
+) -> [Uv; 3] {
+    let mut out = [[0; 2]; 3];
+    let mut known = [false; 3];
+    // Regions start and end together: each choice depends on the previous one.
+    let mut last = 0;
+    for (step, i) in [2, 0, 1].into_iter().enumerate() {
+        let list = &lists[i];
+        let slot = (3 + ((step * 3 + last) * 3 + near[i].min(2)) * 2 + (list.len() > near[i]) as usize) * 5;
+        let j = pick(c, &mut model.uv_pick[slot..slot + 5], list, target[i]);
+        known[i] = j < list.len();
+        if known[i] {
+            out[i] = list[j];
+        }
+        last = if !known[i] { 2 } else { (j > 0) as usize };
+    }
+    let side = if next.filter(|&a| a != 0.0).unwrap_or(model.uv_size.front) < 0.0 { -1.0 } else { 1.0 };
+    let length = |i: usize, j: usize| {
+        let e = vsub3(at[i], at[j]);
+        dot(e, e).sqrt()
+    };
+    while let Some(i) = [2, 0, 1].into_iter().find(|&i| !known[i]) {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let (kind, guess, size) = match (known[j], known[k]) {
+            (true, true) => {
+                let side = if forward { side } else { -side };
+                (0, third_uv([at[j], at[k], at[i]], out[j], out[k], side), length(i, j).min(length(i, k)))
+            }
+            (true, false) => (1, out[j], length(i, j)),
+            (false, true) => (1, out[k], length(i, k)),
+            _ => {
+                // The first triangle of a region may be anywhere in the texture.
+                out[i] = [0, 1].map(|k| c.raw(target[i][k] as u32, uv_bits) as i32);
+                known[i] = true;
+                continue;
+            }
+        };
+        let slot = (model.uv_size.bin(size) * 2 + kind) * 2;
+        out[i] = std::array::from_fn(|k| {
+            guess[k].wrapping_add(c.int(&mut model.uv_new[slot + k], target[i][k].wrapping_sub(guess[k]))).clamp(-(1 << 24), 1 << 24)
+        });
+        known[i] = true;
+    }
+    let (p, uv) = if forward { (at, out) } else { ([at[1], at[0], at[2]], [out[1], out[0], out[2]]) };
+    model.uv_size.learn(p, uv);
+    out
+}
+
 /// Second part, for one vertex: geometry, connectivity, texture.
 pub fn code_split<C: Coder>(
     c: &mut C,
@@ -532,13 +661,26 @@ pub fn code_split<C: Coder>(
         for (i, &uv) in values.iter().enumerate() {
             let pair = rec.and_then(|r| r.uv_pairs.iter().find(|p| super::simplify::midpoint(p.0, p.1) == uv))
                 .map(|p| if swap { (p.1, p.0) } else { *p });
-            let ctx = i.min(2) * 3 + values.len().min(3) - 1;
+            // A region with faces on both sides was cut by the split.
+            let mut on = [false; 2];
+            if !shape.old {
+                for (&f, side) in faces.iter().zip(&sides) {
+                    let f = &m.faces[f as usize];
+                    if f.corners[f.index_of(s).unwrap()].uv == uv {
+                        on[0] |= *side != Side::S1;
+                        on[1] |= *side != Side::S0;
+                    }
+                }
+            }
+            let spread = if on == [true; 2] { 2 } else { on[1] as usize };
+            let ctx = (spread * 3 + i.min(2)) * 3 + values.len().min(3) - 1;
             if c.bit(&mut model.uv_split[ctx], pair.is_some()) {
                 let guess = predict_uv(m, s, uv, dv);
                 let set = values.len().min(3) - 1;
+                let slot = if shape.old { 0 } else { model.uv_size.bin(dl) } * 6 + set * 2;
                 let mut du = pair.map_or([0; 2], |(a, b)| [a[0] - b[0], a[1] - b[1]]);
                 for k in 0..2 {
-                    du[k] = guess[k].wrapping_add(c.int(&mut model.uv_delta[set * 2 + k], du[k].wrapping_sub(guess[k])));
+                    du[k] = guess[k].wrapping_add(c.int(&mut model.uv_delta[slot + k], du[k].wrapping_sub(guess[k])));
                 }
                 if !C::ENCODING && du.iter().any(|v| v.unsigned_abs() > 1 << 24) {
                     return corrupt();
@@ -677,6 +819,13 @@ pub fn code_split<C: Coder>(
                         add(1 - end, if end == 0 { x.2 } else { x.1 });
                     }
                 }
+                // How many values the neighbouring faces suggest.
+                let near = lists.each_ref().map(|l| l.len());
+                let mut add = |l: usize, u: Uv| {
+                    if !lists[l].contains(&u) {
+                        lists[l].push(u);
+                    }
+                };
                 for x in &merged {
                     add(0, x.1);
                     add(1, x.2);
@@ -685,9 +834,19 @@ pub fn code_split<C: Coder>(
                     let f = &m.faces[f as usize];
                     add(2, f.corners[f.index_of(w).unwrap()].uv);
                 }
-                out[2] = code_uv(c, model, 0, &lists[2], uv[2]);
-                out[0] = code_uv(c, model, 1, &lists[0], uv[0]);
-                out[1] = code_uv(c, model, 1, &lists[1], uv[1]);
+                if shape.old {
+                    out[2] = code_uv(c, model, 0, &lists[2], uv[2]);
+                    out[0] = code_uv(c, model, 1, &lists[0], uv[0]);
+                    out[1] = code_uv(c, model, 1, &lists[1], uv[1]);
+                } else {
+                    let at = [p0, p1, m.verts[w as usize].pos].map(|p| p.map(f64::from));
+                    // Which side of the texture the region shows, from the face next to this one.
+                    let next = along.first().map(|&(k, _)| {
+                        let uv: SmallVec<[Uv; 8]> = m.faces[faces[k] as usize].corners.iter().map(|c| c.uv).collect();
+                        uv_area(&uv)
+                    });
+                    out = code_triangle_uv(c, model, &lists, at, forward, next, near, shape.uv_bits, uv);
+                }
             }
             tris.push(NewTri { w, forward, material, uv: out, source });
             n += 1;

@@ -49,3 +49,11 @@ L'encodeur choisit l'ordre ; le décodeur le suit sans le connaître à l'avance
 | `Thesis` (défaut) | À chaque étape, le paquet qui donne la meilleure qualité MS-SSIM par octet (section 3.8) |
 | `Gain` | Le plus grand gain de qualité par octet (expérimental) |
 | `Proportional` | Même part des octets des deux côtés, sans mesure |
+
+## Versions
+
+- **1** : première version.
+- **2** : table des niveaux de détail dans l'en-tête.
+- **3** : les probabilités s'adaptent plus vite au début (décalage de 1 à 7 selon le nombre de bits déjà vus). Pour un nouveau triangle, le fichier indique d'abord quels coins reprennent une valeur connue, puis donne les autres : le troisième coin est prédit par similitude avec le triangle 3D, le deuxième est relatif au premier, et un premier coin sans voisin est écrit tel quel.
+
+Le lecteur ouvre les trois versions.

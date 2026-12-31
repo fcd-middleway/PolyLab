@@ -20,7 +20,7 @@ pub fn check_lossless(name: &str, input: &PolyMesh, merge: bool, link: bool, kin
     m.validate().unwrap_or_else(|e| panic!("{name}: base: {e}"));
 
     // Base mesh in the decoder's numbering.
-    let shape = Shape { has_uv, num_materials: 1 + full.faces.iter().map(|f| f.material as u32).max().unwrap_or(0) };
+    let shape = Shape { has_uv, num_materials: 1 + full.faces.iter().map(|f| f.material as u32).max().unwrap_or(0), uv_bits: 12, old: false };
     let mut base = CodecMesh::default();
     let mut t = Truth {
         source: &m,
@@ -458,22 +458,28 @@ fn levels_group_the_packets() {
     }
 }
 
+/// `v2-textured.plyc` was written by version 2 of the format, from the same model.
 #[test]
-fn files_of_the_first_version_still_open() {
-    let (_, bytes) = textured_file(&Options::default());
-    let mut now = Decoder::new();
-    now.push(&bytes);
-    while now.step().unwrap().is_some() {}
-    let h = now.header().unwrap();
-    // The same file without its table of levels, at the end of the header.
-    let (size, levels) = (bytes[5] as usize, 1 + h.levels.len());
+fn older_files_still_open() {
+    let read = |bytes: &[u8]| {
+        let mut d = Decoder::new();
+        d.push(bytes);
+        while d.step().unwrap().is_some() {}
+        assert!(d.finished());
+        d
+    };
+    let now = read(&textured_file(&Options::default()).1);
+    let bytes = include_bytes!("../../test-data/v2-textured.plyc");
+    let second = read(bytes);
+    // Version 1 is the same without its table of levels, at the end of the header.
+    let (size, levels) = (bytes[5] as usize, 1 + second.header().unwrap().levels.len());
     assert!(size < 128, "both lengths fit in one byte");
-    let old = [&b"PLYC\x01"[..], &[(size - levels) as u8], &bytes[6..6 + size - levels], &bytes[6 + size..]].concat();
-    let mut d = Decoder::new();
-    d.push(&old);
-    while d.step().unwrap().is_some() {}
-    assert!(d.finished() && d.mesh().unwrap().canonical() == now.mesh().unwrap().canonical());
-    let g = d.header().unwrap();
+    let first = read(&[&b"PLYC\x01"[..], &[(size - levels) as u8], &bytes[6..6 + size - levels], &bytes[6 + size..]].concat());
+    for d in [&first, &second] {
+        assert!(d.mesh().unwrap().canonical() == now.mesh().unwrap().canonical());
+        assert!(d.texture(0).unwrap().to_rgba(4096) == now.texture(0).unwrap().to_rgba(4096));
+    }
+    let g = first.header().unwrap();
     assert_eq!(g.levels, (1..=g.mesh_packets + g.texture_packets).collect::<Vec<_>>());
 }
 

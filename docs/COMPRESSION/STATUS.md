@@ -23,9 +23,9 @@ Réglages par défaut (12 bits). Temps mesurés dans une machine virtuelle, sur 
 
 | Modèle | Sommets | Original | Compressé | Compression |
 |---|---|---|---|---|
-| Dragon (Stanford) | 437 645 | 33,40 Mo (OBJ) | 859 Ko, soit 17,13 bits par sommet codé | 12 s en natif ; 20 s dans le navigateur (exemple à 401 236 sommets) |
-| Wall-E, avec sa texture | 9 741 | 10,58 Mo (OBJ + PNG) | 655 Ko | 8 s dans le navigateur |
-| Wall-E, sans perte | 9 741 | 10,58 Mo | 4,27 Mo | 21 s dans le navigateur (pendant d'autres tests) |
+| Dragon (Stanford) | 437 645 | 33,40 Mo (OBJ) | 854 Ko, soit 17,03 bits par sommet codé | 12 s en natif ; 20 s dans le navigateur (exemple à 401 236 sommets) |
+| Wall-E, avec sa texture | 9 741 | 10,58 Mo (OBJ + PNG) | 644 Ko | 9 s dans le navigateur |
+| Wall-E, sans perte | 9 741 | 10,58 Mo | 4,26 Mo | 21 s dans le navigateur (pendant d'autres tests) |
 
 Le Dragon a 401 236 sommets codés : ceux qui tombent au même endroit après quantification sont fusionnés. La thèse donne 23,65 bits par sommet pour ce modèle (chapitre 4). La comparaison reste indicative, car le modèle et son prétraitement peuvent différer.
 
@@ -49,9 +49,9 @@ MS-SSIM de Wall-E (géométrie et texture) selon les octets reçus, pour les tro
 
 | Ordre | 5 Ko | 10 Ko | 20 Ko | 40 Ko | 80 Ko |
 |---|---|---|---|---|---|
-| Gain visuel par octet (réglage de l'interface) | 0,656 | 0,729 | 0,844 | 0,929 | 0,993 |
-| Qualité visuelle par octet (section 3.8 de la thèse) | 0,634 | 0,655 | 0,806 | 0,909 | 0,989 |
-| Répartition égale | 0,558 | 0,595 | 0,634 | 0,654 | 0,731 |
+| Gain visuel par octet (réglage de l'interface) | 0,693 | 0,752 | 0,868 | 0,953 | 0,996 |
+| Qualité visuelle par octet (section 3.8 de la thèse) | 0,651 | 0,700 | 0,847 | 0,924 | 0,996 |
+| Répartition égale | 0,579 | 0,623 | 0,649 | 0,696 | 0,753 |
 
 Piste pour une V2 : une précision plus faible pour les premières vagues, puis affinée. À titre d'indice, coder tout le maillage à 10 bits au lieu de 12 réduit l'erreur géométrique de 17 % à 1 bit par sommet et de 13 % à 2 bits par sommet sur le Dragon à 23 000 sommets, mais n'apporte rien sur celui à 100 000 sommets.
 
@@ -63,7 +63,7 @@ La figure 4.10 donne la même mesure pour quatre modèles texturés. Les modèle
 |---|---|---|---|---|
 | Creature, Dwarf (thèse) | ~0,95 | ~0,98 | ~0,98 | ~0,99 |
 | Tractor, non-variété avec polygones (thèse) | ~0,70 | ~0,81 | ~0,84 | ~0,91 |
-| Wall-E, 121 composantes (ici) | 0,729 | 0,844 | 0,929 | 0,993 |
+| Wall-E, 121 composantes (ici) | 0,752 | 0,868 | 0,953 | 0,996 |
 
 ### Faces retournées
 
@@ -82,29 +82,43 @@ Bits par sommet, sans les images de texture. Le même détail s'affiche dans l'a
 
 | Modèle | Total | Sommets à éclater | Positions | Arêtes et faces | Coordonnées de texture |
 |---|---|---|---|---|---|
-| Livre (non-variété) | 15,0 | 1,2 | 11,0 | 2,7 | |
-| Planète (240 950 sommets) | 18,7 | 1,8 | 12,6 | 4,4 | |
+| Livre (non-variété) | 14,4 | 1,2 | 10,6 | 2,4 | |
+| Planète (240 950 sommets) | 18,7 | 1,8 | 12,5 | 4,4 | |
 | Dragon (100 250 sommets) | 20,1 | 1,8 | 13,8 | 4,4 | |
-| Nœud (quadrilatères) | 21,4 | 1,5 | 16,4 | 3,3 | |
-| Mousse (fortement non-variété) | 21,9 | 1,8 | 15,9 | 4,1 | |
-| Essaim (200 composantes) | 22,3 | 1,8 | 16,5 | 3,4 | |
-| Bouteille de Klein | 24,0 | 1,6 | 18,0 | 4,2 | |
-| Méduse | 24,2 | 1,6 | 18,6 | 3,8 | |
-| Dragon (22 998 sommets) | 24,9 | 2,0 | 17,5 | 5,2 | |
-| Nid d'abeilles (1 004 sommets) | 29,5 | 1,6 | 22,2 | 4,7 | |
-| Pyramide de Sierpinski | 30,1 | 3,0 | 17,7 | 9,3 | |
-| Wall-E | 55,2 | 2,4 | 19,9 | 4,5 | 27,8 |
+| Nœud (quadrilatères) | 20,9 | 1,5 | 16,1 | 3,1 | |
+| Mousse (fortement non-variété) | 21,7 | 1,8 | 15,9 | 4,0 | |
+| Essaim (200 composantes) | 22,0 | 1,8 | 16,4 | 3,2 | |
+| Bouteille de Klein | 23,3 | 1,5 | 17,6 | 4,0 | |
+| Méduse | 23,5 | 1,6 | 18,2 | 3,5 | |
+| Dragon (22 998 sommets) | 24,6 | 2,0 | 17,4 | 5,1 | |
+| Nid d'abeilles (1 004 sommets) | 25,9 | 1,5 | 20,3 | 3,1 | |
+| Pyramide de Sierpinski | 29,9 | 2,9 | 17,7 | 9,1 | |
+| Wall-E | 47,0 | 2,3 | 19,6 | 4,1 | 20,3 |
 
-- **Les positions coûtent le plus**, de 60 à 75 % hors texture. La densité joue plus que la topologie : le même Dragon passe de 24,9 à 20,1 bits quand il a quatre fois plus de sommets.
+- **Les positions coûtent le plus**, de 60 à 75 % hors texture. La densité joue plus que la topologie : le même Dragon passe de 24,6 à 20,1 bits quand il a quatre fois plus de sommets.
 - **La non-variété coûte peu** : la mousse est au niveau des modèles ordinaires. Seule la pyramide, dont les solides ne se touchent que par des sommets, double le coût de la connectivité.
-- **Les coordonnées de texture sont le point faible** : la moitié du maillage de Wall-E, à cause de ses nombreuses coutures.
+- **Les coordonnées de texture restent chères** : 20,3 bits pour Wall-E, contre 27,8 avant la version 3 du format. Sur un Dragon découpé en nombreux morceaux de texture, elles passent de 19,2 à 13,0 bits. Le reste vient surtout des nouveaux points le long des coutures.
+
+## Densité des sommets et taille des vagues
+
+Sur la planète, les montagnes sont raffinées avant les zones lisses, mais l'écart se réduit vite : 3 fois plus denses à 1 600 sommets, 1,8 fois à 17 000. Dans une vague, deux sommets fusionnés ne peuvent pas être voisins, et toutes les arêtes sous le poids moyen sont contractées. Une zone lisse ne peut donc pas être simplifiée beaucoup plus vite que le reste.
+
+Essai sur une planète de 60 689 sommets, avec un seuil divisé par deux :
+
+| Seuil de la vague | Vagues | Bits par sommet | Densité des montagnes vers 5 000 sommets | Vers 14 000 à 19 000 sommets |
+|---|---|---|---|---|
+| Poids moyen (thèse) | 73 | 21,0 | ×1,7 | ×1,1 |
+| Moitié du poids moyen | 10 038 | 26,7 | ×2,6 | ×2,1 |
+
+Le raffinement est mieux réparti, mais le fichier grossit de 27 %. Trouver un meilleur compromis est une piste pour une V2.
 
 ## Écarts avec la thèse
 
 - **Niveaux de détail** : les vagues de la thèse sont inchangées, mais regroupées en niveaux. Un niveau se termine quand les données lues ont augmenté de moitié, soit 20 niveaux au lieu de plus de 100 pour le Dragon.
 
 - **Texture** : ondelettes entières 5/3 codées par plans de bits, au lieu du JPEG progressif. Cela permet le sans perte et un découpage plus fin.
-- **Codage entropique** : codeur arithmétique binaire adaptatif.
+- **Codage entropique** : codeur arithmétique binaire adaptatif, qui apprend plus vite en début de fichier.
+- **Coordonnées de texture d'un nouveau triangle** : prédites en supposant qu'il a la même forme dans la texture que dans l'espace.
 - **Métrique géométrique** : distance de Hausdorff échantillonnée sur les sommets voisins de l'arête.
 - **Contractions qui retournent une face** : repoussées en dernier recours (piste donnée en section 3.6). La face est comparée à l'orientation de la surface d'origine, et pas seulement à l'étape précédente. Ces contractions ne comptent pas dans le poids moyen qui fixe la taille des vagues.
 - **Multiplexage** : 12 points de vue par défaut pour la mesure MS-SSIM. Sur Wall-E, 4 et 42 vues donnent la même qualité à débit égal.

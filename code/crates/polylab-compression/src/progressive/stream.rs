@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 
 pub const MAGIC: &[u8; 4] = b"PLYC";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// How much each level of detail grows the part of the file read so far.
 const LEVEL_GROWTH: f32 = 1.5;
@@ -305,7 +305,7 @@ pub fn compress(
     let (nv, nf, ne) = (m.num_verts, m.num_faces, m.num_edges - links.len());
     let extent: [u32; 3] = std::array::from_fn(|k| m.verts.iter().map(|v| v.pos[k]).max().unwrap_or(0) as u32);
     let has_uv = input.has_uvs();
-    let shape = Shape { has_uv, num_materials: input.materials.len().max(1) as u32 };
+    let shape = Shape { has_uv, num_materials: input.materials.len().max(1) as u32, uv_bits: opt.uv_bits, old: false };
     if m.faces.iter().any(|f| f.material as u32 >= shape.num_materials) {
         return Err("A face refers to an unknown material".into());
     }
@@ -598,7 +598,7 @@ fn multiplex(
         }
         while ahead.len() < *jumps.last().unwrap() && fetched < tex_order.len() {
             let (t, k) = tex_order[fetched];
-            states[t].decode_packet(&tex_packets[t][k])?;
+            states[t].decode_packet(&tex_packets[t][k], false)?;
             ahead.push_back((t, luma(&states[t])));
             fetched += 1;
         }
@@ -883,7 +883,7 @@ impl Decoder {
             let bad = || "Corrupt compressed file (inconsistent mesh data)".to_string();
             let mut d = match &o.wave {
                 Some(w) => BinaryDecoder::resume(payload, w.coder),
-                None => BinaryDecoder::new(payload),
+                None => BinaryDecoder::with_steady(payload, o.shape.old),
             };
             if self.mesh_done == o.header.waves() {
                 o.exact = code_final(&mut d, &mut o.mesh, &o.header.quantizer, o.header.has_uv, o.header.lossless, None)?;
@@ -914,7 +914,7 @@ impl Decoder {
             let (&t, rest) = payload.split_first().ok_or("Corrupt compressed file (empty packet)")?;
             let tex = o.textures.get_mut(t as usize).ok_or("Corrupt compressed file (unknown texture)")?;
             // Shared with the copies of this decoder, if any.
-            Arc::make_mut(tex).decode_packet(rest)?;
+            Arc::make_mut(tex).decode_packet(rest, o.shape.old)?;
             self.texture_done += 1;
             Event::Texture(t as usize)
         };
@@ -929,6 +929,9 @@ fn read_header(data: &[u8], version: u8) -> Result<Open, String> {
     let flags = r.u8()?;
     let has_uv = flags & 1 != 0;
     let (position_bits, uv_bits) = (r.u8()?, r.u8()?);
+    if uv_bits > 20 {
+        return Err("Corrupt compressed file (precision)".into());
+    }
     let mut quantizer = Quantizer { pos_min: [0.0; 3], pos_step: 1.0, uv_min: [0.0; 2], uv_step: 1.0 };
     for v in &mut quantizer.pos_min {
         *v = r.f32()?;
@@ -994,7 +997,7 @@ fn read_header(data: &[u8], version: u8) -> Result<Open, String> {
         model: Model::default(),
         scratch: WaveScratch::default(),
         textures,
-        shape: Shape { has_uv, num_materials: nm as u32 },
+        shape: Shape { has_uv, num_materials: nm as u32, uv_bits: uv_bits as u32, old: version < 3 },
         wave: None,
         exact: None,
         header,

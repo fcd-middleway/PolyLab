@@ -19,7 +19,10 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 
 pub const MAGIC: &[u8; 4] = b"PLYC";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
+
+/// How much each level of detail grows the part of the file read so far.
+const LEVEL_GROWTH: f32 = 1.5;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -86,6 +89,8 @@ pub struct CompressionReport {
     pub faces: usize,
     pub edges: usize,
     pub waves: usize,
+    /// Levels of detail, each made of one or more packets.
+    pub levels: usize,
     pub packets: usize,
     pub header_bytes: usize,
     pub mesh_bytes: usize,
@@ -237,6 +242,42 @@ fn read_base(r: &mut Reader, materials: u32) -> Result<CodecMesh, String> {
     Ok(m)
 }
 
+/// Position along a space-filling curve (Morton order) of a point with 21-bit coordinates.
+fn morton(p: [u32; 3]) -> u64 {
+    (0..21).fold(0u64, |k, b| (0..3).fold(k, |k, a| k | ((p[a] as u64 >> b) & 1) << (3 * b + a)))
+}
+
+/// The same mesh with neighbouring vertices and faces close in memory: on large meshes, the
+/// simplification mostly waits for memory.
+fn along_space(m: &PolyMesh) -> PolyMesh {
+    let (lo, hi) = m.positions.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), p| {
+        (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
+    });
+    let size = (0..3).map(|k| hi[k] - lo[k]).fold(f32::MIN_POSITIVE, f32::max);
+    // Casts saturate, and turn NaN into 0.
+    let key = |p: &[f32; 3]| morton(std::array::from_fn(|k| (((p[k] - lo[k]) / size * 1023.0) as u32).min(1023)));
+    let mut order: Vec<u32> = (0..m.positions.len() as u32).collect();
+    order.sort_by_cached_key(|&v| key(&m.positions[v as usize]));
+    let mut place = vec![0u32; order.len()];
+    order.iter().enumerate().for_each(|(i, &v)| place[v as usize] = i as u32);
+    let mut faces: Vec<usize> = (0..m.num_faces()).collect();
+    faces.sort_by_cached_key(|&f| m.corner_vertices[m.face(f)].iter().map(|&v| place[v as usize]).min());
+
+    let mut out = PolyMesh::new();
+    out.positions = order.iter().map(|&v| m.positions[v as usize]).collect();
+    out.uvs = m.uvs.clone();
+    out.materials = m.materials.clone();
+    let mut corners = Vec::new();
+    for f in faces {
+        let c = m.face(f);
+        corners.clear();
+        corners.extend(m.corner_vertices[c.clone()].iter().map(|&v| place[v as usize]));
+        out.push_face(&corners, &m.corner_uvs[c], m.face_materials[f]);
+    }
+    out.lines = m.lines.iter().map(|l| l.map(|v| place[v as usize])).collect();
+    out
+}
+
 /// Compresses a mesh and its textures. `progress` receives a stage name and a fraction.
 pub fn compress(
     input: &PolyMesh,
@@ -251,6 +292,7 @@ pub fn compress(
         return Err("Too many textures (255 at most)".into());
     }
     progress("preprocess", 0.0);
+    let input = &along_space(input);
     let merge = match (opt.merge_vertices, opt.lossless) {
         (false, _) => Merge::Never,
         (true, false) => Merge::SamePlace,
@@ -283,10 +325,7 @@ pub fn compress(
     let alive = || m.verts.iter().enumerate().filter(|(_, v)| v.alive);
     // Along a coarse space-filling order, so that position differences stay small.
     let mut order: Vec<usize> = alive().map(|(i, _)| i).collect();
-    order.sort_by_cached_key(|&i| {
-        let p = m.verts[i].pos;
-        (0..21).fold(0u64, |k, b| (0..3).fold(k, |k, a| k | ((p[a] as u64 >> b) & 1) << (3 * b + a)))
-    });
+    order.sort_by_cached_key(|&i| morton(m.verts[i].pos.map(|v| v as u32)));
     for &i in &order {
         truth.vert_from_source[i] = base.add_vertex(m.verts[i].pos);
         truth.vert_to_source.push(i as u32);
@@ -382,18 +421,12 @@ pub fn compress(
     }
     h.0.extend(&header_mesh.0);
 
-    let mut out = Writer(MAGIC.to_vec());
-    out.0.push(VERSION);
-    out.varint(h.0.len() as u64);
-    out.0.extend(&h.0);
-    let header_bytes = out.0.len();
     let mut report = CompressionReport {
         vertices: nv,
         faces: nf,
         edges: ne,
         waves: waves.len(),
         packets: mesh_packets.len() + tex_order.len(),
-        header_bytes,
         preprocess: pre,
         ..Default::default()
     };
@@ -420,11 +453,36 @@ pub fn compress(
         }
         plan
     };
+    let (mut i, mut j) = (0, 0);
+    let sizes: Vec<usize> = plan.iter().map(|&tex| {
+        let n = if tex { &mut j } else { &mut i };
+        *n += 1;
+        if tex { tex_cost[*n - 1] } else { mesh_packets[*n - 1].len() }
+    }).collect();
+    let mut levels = group_levels(h.0.len(), &sizes);
     // It changes nothing visible, so it comes last.
     if let Some(p) = final_packet {
+        // Lossless data may outweigh everything before: it is a level of its own.
+        if opt.lossless || levels.is_empty() {
+            levels.push(plan.len());
+        }
+        *levels.last_mut().unwrap() = plan.len() + 1;
         mesh_packets.push(p);
         plan.push(false);
     }
+    h.varint(levels.len() as u64);
+    let mut from = 0;
+    for &to in &levels {
+        h.varint((to - from) as u64);
+        from = to;
+    }
+
+    let mut out = Writer(MAGIC.to_vec());
+    out.0.push(VERSION);
+    out.varint(h.0.len() as u64);
+    out.0.extend(&h.0);
+    report.header_bytes = out.0.len();
+    report.levels = levels.len();
 
     let (mut i, mut j) = (0, 0);
     for tex in plan {
@@ -448,6 +506,29 @@ pub fn compress(
     report.total_bytes = out.0.len();
     progress("done", 1.0);
     Ok((out.0, report))
+}
+
+/// Groups packets into levels of detail: number of packets applied at the end of each.
+///
+/// Waves are many and most of them change little. A level ends when the bytes read have grown
+/// by [`LEVEL_GROWTH`] since the previous one, so that each is a visible step.
+fn group_levels(header: usize, packets: &[usize]) -> Vec<usize> {
+    let mut levels = Vec::new();
+    let (mut size, mut last) = (header as f32, header as f32);
+    for (i, &p) in packets.iter().enumerate() {
+        size += p as f32;
+        if size >= last * LEVEL_GROWTH {
+            levels.push(i + 1);
+            last = size;
+        }
+    }
+    // What is left joins the last level.
+    match levels.last_mut() {
+        Some(l) => *l = packets.len(),
+        None if packets.is_empty() => {}
+        None => levels.push(packets.len()),
+    }
+    levels
 }
 
 /// Orders the packets from the quality of the renders they lead to.
@@ -621,6 +702,8 @@ pub struct Header {
     pub texture_packets: usize,
     pub texture_names: Vec<String>,
     pub materials: Vec<(String, Option<usize>)>,
+    /// Packets applied at the end of each level of detail, in increasing order.
+    pub levels: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -761,7 +844,7 @@ impl Decoder {
             if data.len() < 6 {
                 return Ok(None);
             }
-            if data[4] != VERSION {
+            if !(1..=VERSION).contains(&data[4]) {
                 return Err(format!("Unsupported file version ({})", data[4]));
             }
             let Some((len, k)) = varint(&data[5..])? else { return Ok(None) };
@@ -769,7 +852,7 @@ impl Decoder {
             if data.len() < end {
                 return Ok(None);
             }
-            self.open = Some(Box::new(read_header(&data[5 + k..end])?));
+            self.open = Some(Box::new(read_header(&data[5 + k..end], data[4])?));
             self.start += end;
             self.consumed += end;
             return Ok(Some(Event::Header));
@@ -831,7 +914,7 @@ impl Decoder {
     }
 }
 
-fn read_header(data: &[u8]) -> Result<Open, String> {
+fn read_header(data: &[u8], version: u8) -> Result<Open, String> {
     let mut r = Reader(data);
     let flags = r.u8()?;
     let has_uv = flags & 1 != 0;
@@ -873,9 +956,24 @@ fn read_header(data: &[u8]) -> Result<Open, String> {
         materials.push((name, t.checked_sub(1)));
     }
     let mesh = read_base(&mut r, nm as u32)?;
+    let mut levels = Vec::new();
+    let mut end = 0;
+    // Version 1 had no levels: each packet is one.
+    let count = if version == 1 { mesh_packets.saturating_add(texture_packets) } else { r.size()? };
+    for _ in 0..count {
+        let n = if version == 1 { 1 } else { r.size()? };
+        end += n;
+        if n == 0 || end > mesh_packets + texture_packets {
+            return Err(BAD_HEADER.into());
+        }
+        levels.push(end);
+    }
+    if end != mesh_packets + texture_packets {
+        return Err(BAD_HEADER.into());
+    }
     let header = Header {
         has_uv, linked: flags & 2 != 0, lossless: flags & 4 != 0, position_bits, uv_bits, quantizer, extent, vertices, faces, edges,
-        mesh_packets, texture_packets, texture_names, materials,
+        mesh_packets, texture_packets, texture_names, materials, levels,
     };
     if header.has_final_packet() && header.mesh_packets == 0 {
         return Err(BAD_HEADER.into());

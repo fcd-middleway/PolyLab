@@ -2,6 +2,9 @@ import type { CompressOptions, CompressionReport, LoadedSource, SourceFiles, Str
 
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; progress?: (stage: string, fraction: number) => void };
 
+/** The operation was given up because the user asked for something else. */
+export class Cancelled extends Error {}
+
 /** Promise-based access to the compression worker. */
 export class CompressionClient {
     private worker: Worker;
@@ -43,6 +46,10 @@ export class CompressionClient {
     }
     /** Opens a compressed file; nothing is decoded until `advance` or `seek`. */
     open(bytes: Uint8Array) { return this.call<void>('open', [bytes]); }
+    /** Same, from a web address: the file arrives while it is decoded. */
+    openUrl(url: string) { return this.call<void>('openUrl', [url]); }
+    /** The compressed file, once it has fully arrived. */
+    bytes() { return this.call<Uint8Array>('bytes', []); }
     advance(received: number, maxPackets: number, maxMs: number) { return this.call<StreamState>('advance', [received, maxPackets, maxMs]); }
     seek(level: number) { return this.call<StreamState>('seek', [level]); }
     /** Splits up to `n` vertices, stopping at the next level. */
@@ -53,7 +60,12 @@ export class CompressionClient {
     /** `[rms, max]` as fractions of the diagonal, empty when it cannot be measured. */
     error() { return this.call<number[]>('error', []); }
     exportObj() { return this.call<string>('exportObj', []); }
-    terminate() { this.worker.terminate(); }
+    /** Stops at once, whatever is running. */
+    terminate() {
+        this.worker.terminate();
+        this.pending.forEach((p) => p.reject(new Cancelled('Cancelled')));
+        this.pending.clear();
+    }
     /** Frees the models. */
     dispose() { return this.call<void>('dispose', []); }
 }

@@ -5,6 +5,7 @@
 //! contractions, `wave_codec` codes them, `texture` codes images, `perceptual` orders the
 //! packets, and `stream` puts everything together: [`compress`] and [`Decoder`].
 
+mod fan;
 pub mod error;
 pub mod exact;
 pub mod mesh;

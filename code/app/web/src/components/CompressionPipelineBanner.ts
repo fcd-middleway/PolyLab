@@ -6,7 +6,7 @@ import { escapeHtml } from '../utils/format';
 /**
  * Stage status indicator
  */
-export type StageStatus = 'pending' | 'active' | 'completed' | 'failed';
+export type StageStatus = 'pending' | 'active' | 'completed' | 'failed' | 'skipped';
 
 /**
  * Pipeline stage definition for compression
@@ -89,12 +89,12 @@ export class CompressionPipelineBanner implements UIComponent {
                 </div>
                 <div class="pipeline-actions">
                     <select class="batch-select" id="example-select" aria-label="Example models">
-                        <option value="">Load an example...</option>
+                        <option value="">Choose an example…</option>
                         ${EXAMPLES.map((e) => `<option value="${e.id}" title="${e.traits}">${e.icon} ${e.name}</option>`).join('')}
                     </select>
                     <button class="pipeline-btn pipeline-btn-primary" id="execute-stage-btn">
                         <span class="btn-icon">▶️</span>
-                        <span class="btn-text">Execute Stage</span>
+                        <span class="btn-text" id="execute-stage-label">Run stage</span>
                     </button>
                     <button class="pipeline-btn pipeline-btn-accent" id="execute-all-btn">
                         <span class="btn-icon">⏭️</span>
@@ -164,10 +164,7 @@ export class CompressionPipelineBanner implements UIComponent {
         });
         this.element.querySelector<HTMLSelectElement>('#example-select')?.addEventListener('change', (e) => {
             const select = e.target as HTMLSelectElement;
-            const id = select.value;
-            // Back to the invitation, so that the same example can be chosen again.
-            select.value = '';
-            if (id) this.onExampleCallback?.(id);
+            if (select.value) this.onExampleCallback?.(select.value);
         });
     }
 
@@ -188,7 +185,7 @@ export class CompressionPipelineBanner implements UIComponent {
                     <button 
                         class="pipeline-stage ${isSelected ? 'selected' : ''} ${stage.status}"
                         data-stage-id="${stage.id}"
-                        title="${stage.description}"
+                        title="${stage.description}${stage.status === 'skipped' ? ' (already done in this file)' : ''}"
                     >
                         <div class="stage-icon">${stage.icon}</div>
                         <div class="stage-name">${stage.name}</div>
@@ -200,6 +197,9 @@ export class CompressionPipelineBanner implements UIComponent {
         }).join('');
 
         container.innerHTML = stagesHTML;
+        const selected = this.stages.find((s) => s.id === this.selectedStageId);
+        const label = this.element.querySelector('#execute-stage-label');
+        if (label && selected) label.textContent = `Run: ${selected.name}`;
 
         // Attach click handlers to stages
         container.querySelectorAll('.pipeline-stage').forEach(stageEl => {
@@ -223,6 +223,7 @@ export class CompressionPipelineBanner implements UIComponent {
             case 'completed': return '✓';
             case 'active': return '…';
             case 'failed': return '✗';
+            case 'skipped': return '–';
             case 'pending': return '○';
             default: return '○';
         }
@@ -240,6 +241,12 @@ export class CompressionPipelineBanner implements UIComponent {
         }
 
         appLogger.debug('Stage selected', { stageId });
+    }
+
+    /** Shows which example is loaded, or none. */
+    setExample(id: string | null): void {
+        const select = this.element.querySelector<HTMLSelectElement>('#example-select');
+        if (select) select.value = id ?? '';
     }
 
     /**

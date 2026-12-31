@@ -1,13 +1,13 @@
 import type { UIComponent } from '../types/ui.types';
 import type { StreamState } from '../utils/compressionTypes';
-import { formatBytes } from '../utils/format';
+import { formatBytes, formatDuration } from '../utils/format';
 
 export interface PlayerCallbacks {
     onPlayPause: () => void;
     /** Moves forward or back by one step, see `step`. */
     onStep: (direction: 1 | -1) => void;
-    /** Goes to an absolute level; Infinity is the full model. */
-    onSeek: (level: number) => void;
+    /** Goes to a number of packets; Infinity is the full model. */
+    onSeek: (packets: number) => void;
 }
 
 /** Playback controls of a compressed file: play, step, level of detail, bandwidth. */
@@ -15,6 +15,8 @@ export class CompressionPlayer implements UIComponent {
     element: HTMLElement;
     private slider: HTMLInputElement;
     private dragging = false;
+    /** Packets applied at the end of each level of detail, from the base mesh. */
+    private ends: number[] = [0];
 
     constructor(private callbacks: PlayerCallbacks) {
         this.element = document.createElement('div');
@@ -36,12 +38,13 @@ export class CompressionPlayer implements UIComponent {
                         <option value="10">10 edges</option>
                         <option value="100">100 edges</option>
                         <option value="1000">1,000 edges</option>
+                        <option value="wave">1 wave</option>
                         <option value="level" selected>1 level</option>
                     </select>
                 </label>
                 <label class="player-rate">Bandwidth
                     <select id="player-rate" class="batch-select">
-                        <option value="auto" selected>Auto (6 s)</option>
+                        <option value="auto" selected>Auto</option>
                         <option value="10000">10 KB/s</option>
                         <option value="50000">50 KB/s</option>
                         <option value="250000">250 KB/s</option>
@@ -61,7 +64,7 @@ export class CompressionPlayer implements UIComponent {
         this.slider = this.get('player-level') as HTMLInputElement;
         this.slider.addEventListener('input', () => {
             this.dragging = true;
-            this.callbacks.onSeek(Number(this.slider.value));
+            this.callbacks.onSeek(this.ends[Number(this.slider.value)]);
         });
         this.slider.addEventListener('change', () => { this.dragging = false; });
         this.hide();
@@ -71,20 +74,32 @@ export class CompressionPlayer implements UIComponent {
         return this.element.querySelector(`#${id}`)!;
     }
 
-    /** Simulated network speed, in bytes per second. */
-    /** `total` is the size of the file, that the automatic bandwidth sends in six seconds. */
-    bytesPerSecond(total: number): number {
+    /**
+     * Largest speed, in bytes per second. When automatic, a local file of `total` bytes takes
+     * six seconds, and one that comes from the network is shown as fast as it arrives.
+     */
+    bytesPerSecond(total: number, remote: boolean): number {
         const value = (this.get('player-rate') as HTMLSelectElement).value;
-        return value === 'auto' ? total / 6 : Number(value);
+        if (value !== 'auto') return Number(value);
+        return remote ? Infinity : total / 6;
     }
 
-    /** Edges expanded by one step, or a whole level of detail. */
-    get step(): number | 'level' {
+    /** Edges expanded by one step, or a whole wave or level of detail. */
+    get step(): number | 'wave' | 'level' {
         const value = (this.get('player-step') as HTMLSelectElement).value;
-        return value === 'level' ? value : Number(value);
+        return value === 'level' || value === 'wave' ? value : Number(value);
     }
 
-    hide(): void { this.element.style.display = 'none'; }
+    /** Where one level forward or back leads from a number of packets, in packets. */
+    neighbour(packets: number, partial: boolean, direction: 1 | -1): number {
+        if (direction > 0) return this.ends.find((e) => e > packets) ?? packets;
+        return this.ends.filter((e) => e < packets || (partial && e === packets)).pop() ?? 0;
+    }
+
+    hide(): void {
+        this.element.style.display = 'none';
+        this.get('player-info').textContent = '';
+    }
     show(): void { this.element.style.display = ''; }
 
     setPlaying(playing: boolean): void {
@@ -93,23 +108,33 @@ export class CompressionPlayer implements UIComponent {
         button.title = playing ? 'Pause' : 'Stream';
     }
 
-    update(s: StreamState): void {
+    /** `seconds` is the time spent receiving the file so far, if it was streamed from the start. */
+    update(s: StreamState, seconds: number | null): void {
         const h = s.header;
-        const levels = h ? h.meshPackets + h.texturePackets : 1;
-        this.slider.max = String(levels);
-        if (!this.dragging) this.slider.value = String(s.level);
+        this.ends = [0, ...(h?.levels ?? [])];
+        const levels = this.ends.length - 1;
+        const level = this.ends.filter((e) => e <= s.level).length - 1;
+        this.slider.max = String(Math.max(1, levels));
+        if (!this.dragging) this.slider.value = String(level);
         this.get('player-received').style.width = `${s.total ? (100 * s.received) / s.total : 0}%`;
+        const info = this.get('player-info');
         if (!h) {
-            this.get('player-info').textContent = `Waiting for the header… ${formatBytes(s.received)} of ${formatBytes(s.total)}`;
+            info.textContent = `Waiting for the first bytes… ${formatBytes(s.received)} of ${formatBytes(s.total)}`;
             return;
         }
-        this.get('player-info').textContent = [
-            `Level ${s.level}/${levels}`,
-            `Mesh ${s.meshDone}/${h.meshPackets}${s.wave ? ` + ${s.wave[0].toLocaleString()} of ${s.wave[1].toLocaleString()} edges` : ''}`,
-            ...(h.texturePackets ? [`Texture ${s.textureDone}/${h.texturePackets}`] : []),
-            `${formatBytes(s.consumed)} of ${formatBytes(s.total)}`,
+        const between = s.level > this.ends[level] || s.wave;
+        info.textContent = [
+            `Level of detail ${level}/${levels}${between ? '+' : ''}`,
             `${s.vertices.toLocaleString()} of ${h.vertices.toLocaleString()} vertices`,
+            `${formatBytes(s.consumed)} of ${formatBytes(s.total)} (${((100 * s.consumed) / Math.max(1, s.total)).toFixed(1)}%)`,
+            ...(seconds !== null ? [`Received in ${formatDuration(seconds * 1000)}`] : []),
+            `Decoded in ${formatDuration(s.decodeMs)}`,
         ].join('  ·  ');
+        info.title = [
+            `Waves of vertex splits: ${Math.min(s.meshDone, h.waves)} of ${h.waves}`,
+            ...(s.wave ? [`Current wave: ${s.wave[0].toLocaleString()} of ${s.wave[1].toLocaleString()} splits`] : []),
+            ...(h.texturePackets ? [`Texture packets: ${s.textureDone} of ${h.texturePackets}`] : []),
+        ].join('\n');
     }
 
     render(): void { /* Built once by the constructor. */ }

@@ -1,7 +1,7 @@
 //! Encoder side of the simplification: edge contraction and decimation waves.
 
 use super::mesh::*;
-use super::metrics::{Metric, MetricScratch};
+use super::metrics::{Metric, Weigher};
 use smallvec::SmallVec;
 
 /// Where a corner of the merged vertex `s` goes when `s` is split again.
@@ -187,11 +187,13 @@ pub fn decimate(
 ) -> Vec<Vec<Contraction>> {
     let start = m.num_verts.max(1) as f32;
     let mut waves = Vec::new();
-    let mut scratch = MetricScratch::default();
+    let mut weigher = Weigher::default();
     let mut dirty = vec![true; m.verts.len()];
     let mut locked = vec![false; m.verts.len()];
     // Candidate edges `(a, b, weight)` with `a < b`.
     let mut edges: Vec<(u32, u32, f32)> = Vec::new();
+    // Those light enough for the current wave, lightest first.
+    let mut queue: Vec<(u32, u32, f32)> = Vec::new();
     loop {
         edges.retain(|&(a, b, _)| {
             m.verts[a as usize].alive && m.verts[b as usize].alive && !dirty[a as usize] && !dirty[b as usize]
@@ -200,41 +202,25 @@ pub fn decimate(
             if !m.verts[a as usize].alive {
                 continue;
             }
-            for k in 0..m.verts[a as usize].nbrs.len() {
-                let b = m.verts[a as usize].nbrs[k];
-                if a < b && (dirty[a as usize] || dirty[b as usize]) {
-                    let w = if !m.can_contract(a, b) {
-                        f32::INFINITY
-                    } else if m.folds_faces(a, b) {
-                        // Forbidden in the thesis. Kept as a last resort, since a closed
-                        // tetrahedron could not be reduced to a point otherwise.
-                        metric.last_resort()
-                    } else {
-                        metric.weight(m, a, b, &mut scratch)
-                    };
-                    edges.push((a, b, w));
-                }
-            }
+            let moved = dirty[a as usize];
+            weigher.weigh(metric, m, a, |b| moved || dirty[b as usize], &mut edges);
         }
         dirty.fill(false);
         locked.fill(false);
-        edges.sort_unstable_by(|x, y| x.2.total_cmp(&y.2).then((x.0, x.1).cmp(&(y.0, y.1))));
-        let usable = edges.partition_point(|e| e.2.is_finite());
-        if usable == 0 {
+        let usable = || edges.iter().map(|e| e.2).filter(|w| w.is_finite());
+        let (count, total, least) = usable().fold((0usize, 0f64, f32::INFINITY), |(n, t, l), w| (n + 1, t + w as f64, l.min(w)));
+        if count == 0 {
             break;
         }
         let limit = match size {
-            WaveSize::Maximal => f32::INFINITY,
-            WaveSize::Dynamic(k) => {
-                let mean = edges[..usable].iter().map(|e| e.2 as f64).sum::<f64>() / usable as f64;
-                (mean as f32 * k).max(edges[0].2)
-            }
+            WaveSize::Maximal => f32::MAX,
+            WaveSize::Dynamic(k) => ((total / count as f64) as f32 * k).max(least),
         };
+        queue.clear();
+        queue.extend(edges.iter().filter(|e| e.2 <= limit));
+        queue.sort_unstable_by(|x, y| x.2.total_cmp(&y.2).then((x.0, x.1).cmp(&(y.0, y.1))));
         let mut wave = Vec::new();
-        for &(a, b, w) in &edges[..usable] {
-            if w > limit {
-                break;
-            }
+        for &(a, b, w) in &queue {
             if locked[a as usize] || locked[b as usize] || !m.can_contract(a, b) || (w < metric.last_resort() && m.folds_faces(a, b)) {
                 continue;
             }

@@ -15,6 +15,7 @@ Les entiers sont des `varint` (LEB128) et les flottants des `f32` petit-boutiste
 7. Textures : nom, largeur, hauteur, puis plans, niveaux d'ondelettes, plan de bits le plus haut et plancher (1 octet chacun).
 8. Matériaux : nom et numéro de texture (0 si aucune).
 9. Maillage de base : ce qui reste quand plus aucune arête ne peut être contractée, en général un sommet par composante.
+10. Niveaux de détail : leur nombre, puis le nombre de paquets de chacun. Absent en version 1, où chaque paquet compte pour un niveau.
 
 Le pas est le même sur les trois axes, comme le demande la thèse.
 
@@ -24,7 +25,7 @@ Un entier `n` : s'il est pair, un paquet de maillage de `n / 2` octets suit. S'i
 
 ## Paquets de maillage
 
-Un paquet correspond à une vague, donc à un niveau de détail. Il décrit, dans l'ordre d'un arbre couvrant :
+Un paquet correspond à une vague. Un niveau de détail en regroupe plusieurs. Le paquet décrit, dans l'ordre d'un arbre couvrant :
 
 - les sommets à éclater ;
 - la connectivité de chaque éclatement : arêtes et faces à créer, à dupliquer ou à répartir ;

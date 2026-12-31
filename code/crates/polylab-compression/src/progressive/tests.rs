@@ -395,3 +395,83 @@ fn wall_e_is_lossless() {
     assert_eq!(r.preprocess.components, 119);
     assert!(bytes.len() < 75_000, "{} bytes", bytes.len());
 }
+
+#[test]
+fn fast_weights_match_the_general_ones() {
+    let rng = &mut StdRng::seed_from_u64(5);
+    let mut seen = 0;
+    let mut check = |input: &PolyMesh| {
+        let (mut m, _, _) = CodecMesh::build(input, 12, 12, true, false).unwrap();
+        for kind in [MetricKind::Geometry, MetricKind::Texture, MetricKind::Combined] {
+            let metric = Metric::new(kind, 0.5, &m);
+            // At several stages of the simplification.
+            for _ in 0..3 {
+                let (mut weigher, mut scratch, mut out) = (Weigher::default(), MetricScratch::default(), vec![]);
+                for a in (0..m.verts.len() as u32).filter(|&a| m.verts[a as usize].alive) {
+                    weigher.weigh(&metric, &m, a, |_| true, &mut out);
+                }
+                for &(a, b, w) in &out {
+                    let slow = metric.full_weight(&m, a, b, &mut scratch);
+                    // Rounding may turn a flat triangle into a flipped one, or not.
+                    let flat = slow >= 2.0 * metric.diagonal * 0.5 || w >= 2.0 * metric.diagonal * 0.5;
+                    let near = (w - slow).abs() <= 1e-2 + 1e-3 * slow;
+                    assert!(w == slow || near || (flat && metric.kind != MetricKind::Texture && w.is_finite() && slow.is_finite()), "{a} {b}: {w} instead of {slow}");
+                    seen += (w.is_finite() && near) as usize;
+                }
+                out.retain(|e| e.2.is_finite());
+                out.sort_by(|x, y| x.2.total_cmp(&y.2));
+                for (a, b, _) in out.into_iter().take(m.num_verts / 5) {
+                    if m.verts[a as usize].alive && m.verts[b as usize].alive && m.has_edge(a, b) && m.can_contract(a, b) {
+                        m.contract(a, b);
+                    }
+                }
+            }
+        }
+    };
+    (0..30).for_each(|_| check(&soup(rng)));
+    let grid = textured_file(&Options::default()).0;
+    check(&grid);
+    assert!(seen > 1000, "{seen}");
+}
+
+#[test]
+fn levels_group_the_packets() {
+    for lossless in [false, true] {
+        let (_, bytes) = textured_file(&Options { lossless, ..Options::default() });
+        let mut d = Decoder::new();
+        d.push(&bytes);
+        let (mut last, mut done) = (0, 0);
+        d.step().unwrap();
+        let h = d.header().unwrap().clone();
+        assert_eq!(*h.levels.last().unwrap(), h.mesh_packets + h.texture_packets);
+        assert!(h.levels.len() < h.mesh_packets + h.texture_packets);
+        for &end in &h.levels {
+            while done < end {
+                assert!(d.step().unwrap().is_some());
+                done += 1;
+            }
+            assert!(d.consumed() > last * 5 / 4, "a level should bring something");
+            last = d.consumed();
+        }
+        assert!(d.finished());
+    }
+}
+
+#[test]
+fn files_of_the_first_version_still_open() {
+    let (_, bytes) = textured_file(&Options::default());
+    let mut now = Decoder::new();
+    now.push(&bytes);
+    while now.step().unwrap().is_some() {}
+    let h = now.header().unwrap();
+    // The same file without its table of levels, at the end of the header.
+    let (size, levels) = (bytes[5] as usize, 1 + h.levels.len());
+    assert!(size < 128, "both lengths fit in one byte");
+    let old = [&b"PLYC\x01"[..], &[(size - levels) as u8], &bytes[6..6 + size - levels], &bytes[6 + size..]].concat();
+    let mut d = Decoder::new();
+    d.push(&old);
+    while d.step().unwrap().is_some() {}
+    assert!(d.finished() && d.mesh().unwrap().canonical() == now.mesh().unwrap().canonical());
+    let g = d.header().unwrap();
+    assert_eq!(g.levels, (1..=g.mesh_packets + g.texture_packets).collect::<Vec<_>>());
+}

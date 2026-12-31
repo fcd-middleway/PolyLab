@@ -20,12 +20,20 @@ const DISPLAY_SIZE = 3;
 let ready: Promise<unknown> | null = null;
 let source: CompressionSource | null = null;
 
+/** Bytes arrived so far, in a buffer that may be larger. */
 let file: Uint8Array = new Uint8Array(0);
+let arrived = 0;
+/** Announced size, or 0 when the server does not tell. */
+let announced = 0;
+let network: Download | null = null;
 let decoder: StreamDecoder | null = null;
 let header: StreamHeader | null = null;
 let pushed = 0;
 /** Vertex count after each packet seen so far, index 0 being the header (base mesh). */
 let levels: number[] = [];
+/** Decoding time up to each of them, and up to the current state, in milliseconds. */
+let times: number[] = [];
+let clock = 0;
 /** Earlier states, to go back without decoding from the start. */
 let snapshots: { level: number; pushed: number; decoder: StreamDecoder }[] = [];
 const MAX_SNAPSHOTS = 6;
@@ -163,14 +171,20 @@ const displaySize = (min: number[], max: number[]) => {
 function compress(options: CompressOptions, progress: (stage: string, fraction: number) => void): CompressionReport & { bytes: Uint8Array } {
     if (!source) throw new Error('Load a mesh first');
     let last = 0;
-    const report: CompressionReport = source.compress(options, (stage: string, fraction: number) => {
+    const phases: Record<string, number> = {};
+    let since = performance.now(), running = '';
+    const report: Omit<CompressionReport, 'phases'> = source.compress(options, (stage: string, fraction: number) => {
         const now = performance.now();
+        if (stage !== running) {
+            if (running) phases[running] = (phases[running] ?? 0) + now - since;
+            [running, since] = [stage, now];
+        }
         if (now - last > 50) {
             last = now;
             progress(stage, fraction);
         }
     });
-    return { ...report, bytes: source.take_result() };
+    return { ...report, phases, bytes: source.take_result() };
 }
 
 function restart() {
@@ -178,14 +192,83 @@ function restart() {
     decoder = new StreamDecoder();
     header = null;
     pushed = 0;
+    clock = 0;
 }
 
 function open(bytes: Uint8Array) {
     file = bytes;
+    arrived = announced = bytes.length;
+    network = null;
     levels = [];
+    times = [];
     dropSnapshots();
     restart();
 }
+
+/** A compressed file arriving from a web address. */
+class Download {
+    private controller = new AbortController();
+    private resume: (() => void) | null = null;
+    done = false;
+    error = '';
+    /** Bytes received ahead of decoding before the network has to wait. */
+    static readonly AHEAD = 16 << 20;
+
+    async start(url: string): Promise<void> {
+        const response = await fetch(url, { signal: this.controller.signal }).catch((error) => {
+            throw this.controller.signal.aborted ? error
+                : new Error(`Cannot reach this address. The server must exist and allow this site (CORS). ${error.message}`);
+        });
+        if (!response.ok || !response.body) throw new Error(`The server answered ${response.status} ${response.statusText}`.trim());
+        open(new Uint8Array(0));
+        network = this;
+        // With a content encoding, the length is that of the encoded data.
+        announced = response.headers.get('content-encoding') ? 0 : Number(response.headers.get('content-length')) || 0;
+        file = new Uint8Array(Math.min(announced, 1 << 28) || 1 << 16);
+        void this.pump(response.body.getReader()).catch((error) => {
+            if (!this.controller.signal.aborted) this.error = `The connection was lost: ${error.message}`;
+        });
+    }
+
+    private async pump(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+        for (;;) {
+            while (arrived - pushed > Download.AHEAD) await new Promise<void>((resolve) => { this.resume = resolve; });
+            const { done, value } = await reader.read();
+            if (this.controller.signal.aborted) return;
+            if (done) break;
+            if (arrived + value.length > file.length) {
+                const larger = new Uint8Array(Math.max(arrived + value.length, file.length * 2));
+                larger.set(file.subarray(0, arrived));
+                file = larger;
+            }
+            file.set(value, arrived);
+            arrived += value.length;
+        }
+        this.done = true;
+        announced = arrived;
+    }
+
+    consumed() {
+        this.resume?.();
+        this.resume = null;
+    }
+
+    abort() {
+        this.controller.abort();
+        this.consumed();
+    }
+}
+
+/** Being opened or read. */
+let download: Download | null = null;
+
+async function openUrl(url: string): Promise<void> {
+    download = new Download();
+    await download.start(url);
+}
+
+const complete = () => !network || network.done;
+const totalSize = () => Math.max(announced, arrived);
 
 function dropSnapshots() {
     snapshots.forEach((s) => s.decoder.free());
@@ -196,7 +279,7 @@ const levelOf = (d: StreamDecoder) => d.mesh_done + d.texture_done;
 
 /** Called between packets: remembers the state at regular positions in the file. */
 function keepSnapshot(d: StreamDecoder) {
-    const next = ((snapshots.length + 1) * file.length) / (MAX_SNAPSHOTS + 1);
+    const next = ((snapshots.length + 1) * totalSize()) / (MAX_SNAPSHOTS + 1);
     if (snapshots.length < MAX_SNAPSHOTS && d.consumed >= next && !d.finished) {
         snapshots.push({ level: levelOf(d), pushed, decoder: d.snapshot() });
     }
@@ -212,6 +295,7 @@ function rewind(level: number) {
         decoder = from.decoder.snapshot();
         pushed = from.pushed;
         header = known;
+        clock = times[from.level] ?? 0;
     }
 }
 
@@ -221,7 +305,9 @@ function dispose() {
     dropSnapshots();
     source = null;
     decoder = null;
+    network = download = null;
     file = new Uint8Array(0);
+    arrived = announced = 0;
 }
 
 /**
@@ -232,12 +318,15 @@ function dispose() {
 function decodeWhile(more: (packets: number) => number, starved = () => false, everything = false): StreamState {
     const d = decoder;
     if (!d) throw new Error('Open a compressed file first');
-    let packets = 0, meshChanged = everything;
+    let packets = 0, meshChanged = everything, waiting = false;
     const changed = new Set<number>(everything && header ? header.textures.keys() : []);
     for (let limit = more(0); limit > 0; limit = more(packets)) {
+        const start = performance.now();
         const event = d.expand(limit);
+        clock += performance.now() - start;
         if (event === -3) {
             if (starved()) continue;
+            waiting = !d.finished;
             break;
         }
         if (event === -2) {
@@ -251,6 +340,7 @@ function decodeWhile(more: (packets: number) => number, starved = () => false, e
         }
         if (d.wave_progress().length === 0) {
             levels[levelOf(d)] = d.vertices;
+            times[levelOf(d)] ??= clock;
             keepSnapshot(d);
         }
     }
@@ -258,8 +348,12 @@ function decodeWhile(more: (packets: number) => number, starved = () => false, e
     const state: StreamState = {
         header,
         size: header ? displaySize(header.min, header.max) : [0, 0, 0],
-        total: file.length,
+        total: totalSize(),
         received: pushed,
+        waiting,
+        complete: complete(),
+        networkError: network?.error ?? '',
+        decodeMs: clock,
         consumed: d.consumed,
         level: levelOf(d),
         meshDone: d.mesh_done,
@@ -291,10 +385,11 @@ function decodeWhile(more: (packets: number) => number, starved = () => false, e
 }
 
 function receive(limit: number) {
-    const end = Math.min(file.length, Math.floor(limit));
+    const end = Math.min(arrived, Math.floor(limit));
     if (end > pushed) {
         decoder!.push(file.subarray(pushed, end));
         pushed = end;
+        network?.consumed();
     }
 }
 
@@ -310,7 +405,7 @@ const ALL = 0xffffffff;
 /** Brings bytes as decoding asks for them, whatever the bandwidth. */
 function fetchMore(): boolean {
     const before = pushed;
-    receive(pushed + Math.min(4096, Math.ceil(file.length / 100)));
+    receive(pushed + Math.min(4096, Math.ceil(totalSize() / 100)));
     return pushed > before;
 }
 
@@ -323,25 +418,33 @@ function seek(level: number): StreamState {
     return decodeWhile(() => (!header || levelOf(d) < level ? ALL : 0), fetchMore, back);
 }
 
-/** Splits `n` more vertices, without going past the end of the current wave. */
+/** Packets at the end of the level before the current state, and at the end of the one after. */
+function around(d: StreamDecoder): [number, number] {
+    const ends = [0, ...(header?.levels ?? [])];
+    const partial = d.wave_progress().length > 0;
+    const before = ends.filter((e) => e < levelOf(d) || (partial && e === levelOf(d))).pop() ?? 0;
+    return [before, ends.find((e) => e > levelOf(d)) ?? levelOf(d)];
+}
+
+/** Splits `n` more vertices, without going past the end of the current level of detail. */
 function expand(n: number): StreamState {
     const d = decoder;
     if (!d) throw new Error('Open a compressed file first');
     const end = d.vertices + n;
-    const mesh = d.mesh_done;
+    const [, last] = around(d);
     // Texture packets on the way are applied for free.
-    return decodeWhile(() => (d.mesh_done === mesh ? end - d.vertices : 0), fetchMore);
+    return decodeWhile(() => (levelOf(d) < last ? end - d.vertices : 0), fetchMore);
 }
 
-/** Undoes `n` splits, without going past the start of the current wave (or of the previous one). */
+/** Undoes `n` splits, without going past the start of the current level (or of the previous one). */
 function contract(n: number): StreamState {
     const d = decoder;
     if (!d) throw new Error('Open a compressed file first');
     const now = d.vertices;
+    const [first] = around(d);
+    const target = Math.max(levels[first], now - n);
     let start = levelOf(d);
-    while (start > 0 && levels[start] >= now) start--;
-    const target = Math.max(levels[start], now - n);
-    // Textures keep their state if the level right before the target allows it.
+    while (start > first && (levels[start] > target || levels[start] === now)) start--;
     rewind(start);
     const e = decoder!;
     return decodeWhile(() => (!header || levelOf(e) < start ? ALL : target - e.vertices), fetchMore, true);
@@ -355,8 +458,12 @@ function levelWithAtMost(vertices: number): number {
 }
 
 const calls: Record<string, (...args: any[]) => any> = {
-    load, open, advance, seek, expand, contract, levelWithAtMost, dispose,
+    load, open, openUrl, advance, seek, expand, contract, levelWithAtMost, dispose,
     error: () => (source && decoder ? Array.from(source.error_of(decoder) as Float32Array) : []),
+    bytes: () => {
+        if (!complete()) throw new Error('The file has not fully arrived yet');
+        return file.slice(0, arrived);
+    },
     exportObj: () => decoder?.to_obj('') ?? '',
 };
 
@@ -371,6 +478,8 @@ function transferables(value: any, out: Transferable[] = []): Transferable[] {
 let queue: Promise<unknown> = Promise.resolve();
 self.onmessage = (e: MessageEvent<{ id: number; call: string; args: any[] }>) => {
     const { id, call, args } = e.data;
+    // What is still arriving is not wanted any more.
+    if (call === 'open' || call === 'openUrl' || call === 'dispose') download?.abort();
     queue = queue.then(async () => {
         try {
             await (ready ??= init());

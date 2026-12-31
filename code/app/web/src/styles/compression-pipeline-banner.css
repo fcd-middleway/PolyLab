@@ -608,3 +608,18 @@
 .pipeline-actions {
     flex-wrap: wrap;
 }
+
+.pipeline-stage.skipped { opacity: 0.55; }
+
+.stream-url { display: flex; gap: 6px; margin-bottom: 6px; }
+.stream-url input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 8px;
+    font: inherit;
+    color: inherit;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+}
+.stream-url button { padding: 6px 12px; cursor: pointer; color: var(--text-primary); background: var(--bg-tertiary); border: 1px solid var(--border-color); border-radius: 4px; }

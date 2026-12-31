@@ -84,6 +84,8 @@ fn main() {
             let m = PolyMesh::from_obj(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
             let mut o = Options::default();
             if let Some(k) = opt("--metric") { o.metric = MetricKind::from_name(k).unwrap() }
+            if let Some(k) = opt("--wave") { o.wave = WaveSize::Dynamic(k.parse().unwrap()) }
+            if let Some(b) = opt("--bits") { o.position_bits = b.parse().unwrap() }
             let t = Instant::now();
             let (data, r) = compress(&m, &[], &o, &mut |_, _| {}).unwrap();
             let (tc, t) = (t.elapsed(), Instant::now());
@@ -91,7 +93,7 @@ fn main() {
             full.push(&data);
             while full.step().unwrap().is_some() {}
             assert!(full.finished());
-            print!("{} v={} waves={} bpv={:.2} comp={tc:.2?} dec={:.2?} |", a[1], r.vertices, r.waves, data.len() as f64 * 8.0 / r.vertices as f64, t.elapsed());
+            print!("{} v={} waves={} levels={} bpv={:.2} comp={tc:.2?} dec={:.2?} |", a[1], r.vertices, r.waves, r.levels, data.len() as f64 * 8.0 / r.vertices as f64, t.elapsed());
             let reference = full.render_mesh().unwrap();
             let mut d = Decoder::new();
             d.push(&data);

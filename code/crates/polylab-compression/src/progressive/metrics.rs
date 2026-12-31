@@ -10,6 +10,7 @@
 //! The Hausdorff distance is measured from the vertices that move: the two ends of the edge
 //! to the new patch, and the merged vertex to the old one.
 
+use super::fan::{self, Fan, FanScratch};
 use super::mesh::*;
 use super::simplify::midpoint;
 use glam::Vec3;
@@ -114,7 +115,20 @@ impl Metric {
         3.0 * self.diagonal + 1.0
     }
 
-    pub fn weight(&self, m: &CodecMesh, a: u32, b: u32, s: &mut MetricScratch) -> f32 {
+    /// Weight of an edge, or infinity if it cannot be contracted.
+    pub fn full_weight(&self, m: &CodecMesh, a: u32, b: u32, s: &mut MetricScratch) -> f32 {
+        if !m.can_contract(a, b) {
+            f32::INFINITY
+        } else if m.folds_faces(a, b) {
+            // Forbidden in the thesis. Kept as a last resort, since a closed tetrahedron
+            // could not be reduced to a point otherwise.
+            self.last_resort()
+        } else {
+            self.weight(m, a, b, s)
+        }
+    }
+
+    fn weight(&self, m: &CodecMesh, a: u32, b: u32, s: &mut MetricScratch) -> f32 {
         let (pa, pb) = (v3(m.verts[a as usize].pos), v3(m.verts[b as usize].pos));
         let len = pa.distance(pb);
         let haus = |s: &mut MetricScratch| self.hausdorff(m, a, b, [pa, pb], len, s);
@@ -172,6 +186,31 @@ fn patches(m: &CodecMesh, a: u32, b: u32, mid: Vec3, s: &mut MetricScratch) {
     }
 }
 
+/// Weights of all candidate edges, vertex by vertex.
+#[derive(Default)]
+pub struct Weigher {
+    fans: [Fan; 2],
+    fan: FanScratch,
+    general: MetricScratch,
+}
+
+impl Weigher {
+    /// Appends `(a, b, weight)` for the neighbours `b > a` that `wanted` selects. The weight
+    /// is infinite if the edge cannot be contracted.
+    pub fn weigh(&mut self, metric: &Metric, m: &CodecMesh, a: u32, wanted: impl Fn(u32) -> bool, out: &mut Vec<(u32, u32, f32)>) {
+        let mut triangles = None;
+        let [fa, fb] = &mut self.fans;
+        for &b in m.verts[a as usize].nbrs.iter().filter(|&&b| a < b && wanted(b)) {
+            let w = if *triangles.get_or_insert_with(|| fa.load(m, a)) && fb.load(m, b) {
+                fan::weight(metric, m, (a, fa), (b, fb), &mut self.fan)
+            } else {
+                metric.full_weight(m, a, b, &mut self.general)
+            };
+            out.push((a, b, w));
+        }
+    }
+}
+
 impl CodecMesh {
     /// Whether some edge around `ab` loses its last face when `ab` is contracted.
     fn creates_dangling_edge(&self, a: u32, b: u32) -> bool {
@@ -189,7 +228,7 @@ impl CodecMesh {
 
     /// Texture regions, seen at either end of the edge, whose texture stays in place while
     /// the vertex moves: their border slides over the surface.
-    fn displaced_borders(&self, a: u32, b: u32) -> usize {
+    pub fn displaced_borders(&self, a: u32, b: u32) -> usize {
         let pairs = self.uv_pairs(a, b);
         let count = |v: u32, first: bool| {
             let mut seen: smallvec::SmallVec<[Uv; 4]> = Default::default();

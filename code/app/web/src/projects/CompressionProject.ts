@@ -23,12 +23,12 @@ import { CompressionPipelineBanner } from '../components/CompressionPipelineBann
 import type { BatchTestResult } from '../components/CompressionPipelineBanner';
 import { CompressionPlayer } from '../components/CompressionPlayer';
 import { CompressionStageParameters } from '../components/CompressionStageParameters';
-import { CompressionClient } from '../utils/compressionClient';
+import { Cancelled, CompressionClient } from '../utils/compressionClient';
 import type { CompressionReport, LoadedSource, StreamState } from '../utils/compressionTypes';
 import { deleteFile, listFiles, readFile, saveFile } from '../utils/compressedLibrary';
 import { EXAMPLES } from '../utils/exampleMeshes';
 import { ViewerModel } from '../utils/viewerModel';
-import { escapeHtml, formatBytes } from '../utils/format';
+import { escapeHtml, formatBytes, formatDuration } from '../utils/format';
 import { meshLogger } from '../utils/logger';
 
 /** Repository meshes used by the batch test, loaded on demand. */
@@ -38,7 +38,7 @@ const ORIGINAL_ID = 'compression-original';
 const DECODED_ID = 'compression-decoded';
 const FRAME_MS = 40;
 
-type Source = { name: string; bytes: number } & Pick<LoadedSource, 'info' | 'missing' | 'size'>;
+type Source = { name: string; bytes: number; loadMs: number } & Pick<LoadedSource, 'info' | 'missing' | 'size'>;
 type ViewMode = 'result' | 'original' | 'compare';
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -58,14 +58,20 @@ export class CompressionProject extends BaseProject {
     private decoded: ViewerModel | null = null;
 
     private source: Source | null = null;
-    private file: { name: string; bytes: Uint8Array } | null = null;
-    private report: CompressionReport | null = null;
+    /** The bytes stay in the worker when the file comes from a web address. */
+    private file: { name: string; bytes: Uint8Array | null; remote: boolean } | null = null;
+    private report: (CompressionReport & { ms: number }) | null = null;
     private stream: StreamState | null = null;
     /** `[rms, max]` of the displayed level. */
     private error: number[] = [];
     private viewMode: ViewMode = 'result';
 
     private busy = false;
+    private running: Promise<unknown> = Promise.resolve();
+    /** Number of the last model asked for: slower requests made before it are dropped. */
+    private request = 0;
+    /** Time spent receiving the file since it was streamed from the start. */
+    private receiving: number | null = null;
     private playing: Promise<void> | null = null;
     private stopRequested = false;
     private seekTarget: number | null = null;
@@ -89,9 +95,9 @@ export class CompressionProject extends BaseProject {
             icon: '📦',
 
             fileCallbacks: {
-                onLoad: async (content, filename) => this.openFiles([new File([content], filename)]),
+                onLoad: async (content, filename) => { this.request++; await this.openFiles([new File([content], filename)]); },
                 onError: (error) => this.setStatus(`❌ ${messageOf(error)}`),
-                onFiles: (files) => this.openFiles(files),
+                onFiles: (files) => { this.request++; return this.openFiles(files); },
                 accept: '.obj,.mtl,.plyc,.png,.jpg,.jpeg,.webp,.bmp'
             },
 
@@ -137,6 +143,7 @@ export class CompressionProject extends BaseProject {
         this.parameters = new CompressionStageParameters({
             onExample: (id) => { void this.loadExample(id); },
             onOpenStored: (name) => { void this.openStored(name); },
+            onOpenUrl: (url) => { void this.openUrl(url); },
             onDeleteStored: (name) => { void deleteFile(name).then(() => this.refreshLibrary()); }
         });
         this.parameters.showStage('load');
@@ -152,7 +159,7 @@ export class CompressionProject extends BaseProject {
         this.player = new CompressionPlayer({
             onPlayPause: () => { void (this.playing ? this.stop() : this.play()); },
             onStep: (direction) => { void this.step(direction); },
-            onSeek: (level) => { void this.seek(level); }
+            onSeek: (packets) => { this.receiving = null; void this.seek(packets); }
         });
 
         this.banner = new CompressionPipelineBanner();
@@ -217,7 +224,7 @@ export class CompressionProject extends BaseProject {
     }
 
     /** Takes an OBJ with its MTL and images, a compressed file, or both to compare them. */
-    private async openFiles(files: File[]): Promise<void> {
+    private async openFiles(files: File[], example: string | null = null): Promise<void> {
         const ending = (...extensions: string[]) => files.filter((f) => extensions.some((e) => f.name.toLowerCase().endsWith(e)));
         const obj = ending('.obj')[0];
         const compressed = ending('.plyc')[0];
@@ -225,9 +232,12 @@ export class CompressionProject extends BaseProject {
             this.setStatus('❌ Select an OBJ file (with its MTL and images) or a PLYC file');
             return;
         }
-        await this.exclusive('load', async () => {
+        await this.cancel();
+        const done = await this.exclusive('load', async () => {
             this.clearModels();
+            this.banner?.setExample(example);
             if (obj) {
+                const start = performance.now();
                 this.setStatus(`Loading ${obj.name}...`);
                 const images = ending('.png', '.jpg', '.jpeg', '.webp', '.bmp');
                 const loaded = await this.client!.load({
@@ -236,7 +246,7 @@ export class CompressionProject extends BaseProject {
                     images: images.map((f) => ({ name: f.name, blob: f }))
                 });
                 const { parts, textures, textureBytes, info, missing, size } = loaded;
-                this.source = { name: obj.name, bytes: obj.size + textureBytes, info, missing, size };
+                this.source = { name: obj.name, bytes: obj.size + textureBytes, info, missing, size, loadMs: performance.now() - start };
                 textures.forEach((t) => this.original!.setTexture(t));
                 this.original!.setParts(parts);
                 this.addToScene(ORIGINAL_ID, `Original: ${obj.name}`, info.vertices, countTriangles(parts));
@@ -248,20 +258,68 @@ export class CompressionProject extends BaseProject {
             this.applyViewMode();
             this.frame();
         });
-        if (compressed && this.file) await this.executeStage('stream');
+        if (!done) return;
+        if (compressed && this.file) await this.startStream();
+        else this.banner?.selectStage('preprocess');
+    }
+
+    /** Gives up the running operation, so that another model can be loaded at any time. */
+    private async cancel(): Promise<void> {
+        if (!this.busy) return;
+        this.stopRequested = true;
+        this.client!.terminate();
+        this.client = new CompressionClient();
+        await this.running;
+    }
+
+    /** A compressed file skips the stages that made it. */
+    private async startStream(): Promise<void> {
+        if (!this.source) {
+            this.banner?.updateStageStatus('preprocess', 'skipped');
+            this.banner?.updateStageStatus('compress', 'skipped');
+        }
+        this.banner?.selectStage('stream');
+        await this.executeStage('stream');
     }
 
     private async loadExample(id: string): Promise<void> {
         const example = EXAMPLES.find((e) => e.id === id);
         if (!example) return;
+        const request = ++this.request;
+        this.banner?.setExample(id);
         this.setStatus(`Loading ${example.name}...`);
         try {
-            await this.openFiles(await example.files());
-            if (this.source) this.setStatus(`✅ Loaded ${example.name}: ${example.traits}. Press Run All to compress and stream it`);
-            else if (this.file) this.setStatus(`📡 Streaming ${example.name}`);
+            if (example.url) {
+                await this.openUrl(await example.url(), id);
+                return;
+            }
+            let files = await example.files();
+            if (example.packed) files = [await unpack(files[0])];
+            if (request !== this.request) return;
+            await this.openFiles(files, id);
+            if (request === this.request && this.source) this.setStatus(`✅ Loaded ${example.name}: ${example.traits}. Press Run All to compress and stream it`);
         } catch (error) {
             this.setStatus(`❌ ${messageOf(error)}`);
         }
+    }
+
+    /** Streams a compressed file from a web address: decoding starts with its first bytes. */
+    private async openUrl(url: string, example: string | null = null): Promise<void> {
+        const request = ++this.request;
+        await this.cancel();
+        if (request !== this.request) return;
+        const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'model.plyc');
+        const done = await this.exclusive('load', async () => {
+            this.clearModels();
+            this.banner?.setExample(example);
+            this.setStatus(`🌐 Connecting to ${new URL(url).host || name}...`);
+            await this.client!.openUrl(url);
+            this.file = { name, bytes: null, remote: true };
+            this.showDecoded(name);
+            this.show(await this.client!.advance(Infinity, 0, 0));
+            this.applyViewMode();
+        });
+        if (done) await this.startStream();
     }
 
     private async refreshLibrary(): Promise<void> {
@@ -274,8 +332,8 @@ export class CompressionProject extends BaseProject {
 
     private async openStored(name: string): Promise<void> {
         try {
+            this.request++;
             await this.openFiles([await readFile(name)]);
-            if (this.file) this.setStatus(`📡 Streaming ${name}`);
         } catch (error) {
             this.setStatus(`❌ ${messageOf(error)}`);
         }
@@ -283,13 +341,18 @@ export class CompressionProject extends BaseProject {
 
     private async openCompressed(name: string, bytes: Uint8Array): Promise<void> {
         await this.client!.open(bytes);
-        this.file = { name, bytes };
+        this.file = { name, bytes, remote: false };
+        this.showDecoded(name);
+        // The header alone gives the coarsest shape and the size of the model.
+        this.show(await this.client!.seek(0));
+    }
+
+    private showDecoded(name: string): void {
         this.decoded!.clear();
         this.scenePanel?.removeMesh(DECODED_ID);
         this.addToScene(DECODED_ID, `Decoded: ${name}`, 0, 0);
         this.stream = null;
-        // The header alone gives the coarsest shape and the size of the model.
-        this.show(await this.client!.seek(0));
+        this.receiving = null;
         this.player!.show();
     }
 
@@ -303,6 +366,7 @@ export class CompressionProject extends BaseProject {
         this.scenePanel?.removeMesh(ORIGINAL_ID);
         this.scenePanel?.removeMesh(DECODED_ID);
         this.source = this.file = this.report = this.stream = null;
+        this.receiving = null;
         this.error = [];
         this.banner?.reset();
         this.parameters?.showStage('load');
@@ -315,12 +379,18 @@ export class CompressionProject extends BaseProject {
     // ========================
 
     /** Runs a stage unless another is running. Resolves to its success. */
-    private async exclusive(stageId: string, action: () => Promise<void>): Promise<boolean> {
+    private exclusive(stageId: string, action: () => Promise<void>): Promise<boolean> {
         if (this.busy) {
-            this.setStatus('⏳ Wait for the current operation to finish');
-            return false;
+            this.setStatus('⏳ Wait for the current operation to finish, or load another model');
+            return Promise.resolve(false);
         }
         this.busy = true;
+        const running = this.run(stageId, action);
+        this.running = running;
+        return running;
+    }
+
+    private async run(stageId: string, action: () => Promise<void>): Promise<boolean> {
         try {
             await this.stop();
             this.banner?.updateStageStatus(stageId, 'active');
@@ -328,6 +398,10 @@ export class CompressionProject extends BaseProject {
             this.banner?.updateStageStatus(stageId, 'completed');
             return true;
         } catch (error) {
+            if (error instanceof Cancelled) {
+                this.banner?.updateStageStatus(stageId, 'pending');
+                return false;
+            }
             meshLogger.error(`Stage failed: ${stageId}`, { error: messageOf(error) });
             this.banner?.updateStageStatus(stageId, 'failed');
             this.setStatus(`❌ ${messageOf(error)}`);
@@ -341,10 +415,11 @@ export class CompressionProject extends BaseProject {
     private async executeStage(stageId: string): Promise<boolean> {
         const stages: Record<string, () => Promise<void>> = {
             load: async () => {
-                if (!this.source && !this.file) throw new Error('Choose a file in the toolbar first');
+                if (!this.source && !this.file) throw new Error('Choose an example, or open a file from the toolbar, first');
             },
             preprocess: async () => {
                 const { info } = this.requireSource();
+                this.partsOpen = true;
                 const kinds = ([['Closed', 'closed'], ['Bordered', 'with borders'], ['NonManifold', 'non-manifold'], ['Wire', 'without faces']] as const)
                     .filter(([key]) => info.kinds[key]).map(([key, label]) => `${info.kinds[key]} ${label}`);
                 this.setStatus(`✅ ${info.components} part${info.components > 1 ? 's' : ''}: ${kinds.join(', ')}`);
@@ -355,10 +430,19 @@ export class CompressionProject extends BaseProject {
             },
             export: () => this.export()
         };
+        if (!this.source && this.file && (stageId === 'preprocess' || stageId === 'compress')) {
+            this.setStatus('ℹ️ This file is already compressed: load an OBJ file or another example to run this stage');
+            return false;
+        }
         const done = await this.exclusive(stageId, stages[stageId]);
         if (done && stageId === 'stream') {
             if (this.stream?.level) await this.seek(0);
             void this.play();
+        } else if (done) {
+            if (stageId === 'compress') this.banner?.updateStageStatus('preprocess', 'completed');
+            // Ready for the next one: the button names it.
+            const next: Record<string, string> = { load: 'preprocess', preprocess: 'compress', compress: 'stream' };
+            if (next[stageId]) this.banner?.selectStage(this.source ? next[stageId] : 'stream');
         }
         return done;
     }
@@ -387,24 +471,25 @@ export class CompressionProject extends BaseProject {
             this.banner?.setProgress(fraction);
             this.setStatus(`🗜️ ${labels[stage] ?? stage}... ${Math.round(fraction * 100)}%`);
         });
-        const seconds = ((performance.now() - start) / 1000).toFixed(1);
+        const ms = performance.now() - start;
         const name = source.name.replace(/\.obj$/i, '') + '.plyc';
         // A full or blocked storage must not lose the result.
         await saveFile(name, bytes).then(() => this.refreshLibrary())
             .catch((error) => meshLogger.warn('The compressed file was not stored', { error: messageOf(error) }));
         await this.openCompressed(name, bytes);
-        this.report = report;
+        this.report = { ...report, ms };
         this.show(await this.client!.seek(Infinity));
         this.applyViewMode();
         this.scheduleError();
         const ratio = source.bytes / report.totalBytes;
-        this.setStatus(`✅ ${formatBytes(source.bytes)} → ${formatBytes(report.totalBytes)} (${ratio.toFixed(1)}× smaller) in ${seconds} s`);
+        this.setStatus(`✅ ${formatBytes(source.bytes)} → ${formatBytes(report.totalBytes)} (${ratio.toFixed(1)}× smaller) in ${formatDuration(ms)}`);
     }
 
     private async export(): Promise<void> {
         if (!this.file) throw new Error('Compress a mesh or open a compressed file first');
-        const { name, bytes } = this.file;
+        const { name } = this.file;
         if (this.parameters!.exportFormat === 'plyc') {
+            const bytes = this.file.bytes ?? await this.client!.bytes();
             await download(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), name);
             this.setStatus(`💾 ${name} (${formatBytes(bytes.length)})`);
         } else {
@@ -420,13 +505,16 @@ export class CompressionProject extends BaseProject {
 
     /** Streams from the current level, or from the start if the model is complete. */
     private async play(): Promise<void> {
-        if (!this.file || this.busy) return;
+        const file = this.file;
+        if (!file || this.busy) return;
         if (this.stream?.finished) await this.seek(0);
         else await this.seeking;
-        if (this.playing) return;
+        // Another operation may have started meanwhile.
+        if (this.playing || this.busy || this.file !== file) return;
+        if (!this.stream?.level) this.receiving = 0;
         this.stopRequested = false;
         this.player!.setPlaying(true);
-        this.playing = this.playLoop().catch((error) => this.setStatus(`❌ ${messageOf(error)}`)).finally(() => {
+        this.playing = this.playLoop().catch((error) => this.fail(error)).finally(() => {
             this.playing = null;
             this.player!.setPlaying(false);
             this.settled();
@@ -434,28 +522,45 @@ export class CompressionProject extends BaseProject {
     }
 
     private async playLoop(): Promise<void> {
-        const start = performance.now();
-        let last = start;
-        let arrived = this.stream?.received ?? 0;
+        const file = this.file!;
+        this.setStatus(`📡 Streaming ${file.name}`);
+        let last = performance.now();
+        // Decoding time between two displays: longer when displaying is slow.
+        let slice = 100;
+        let allowed = this.stream?.received ?? 0;
         while (!this.stopRequested) {
             const now = performance.now();
-            const rate = this.player!.bytesPerSecond(this.stream?.total ?? 0);
-            arrived += (rate * (now - last)) / 1000;
+            const rate = this.player!.bytesPerSecond(this.stream?.total ?? 0, file.remote);
+            // A slow network does not build up a credit for later.
+            allowed = rate === Infinity ? Infinity
+                : Math.min(allowed, (this.stream?.received ?? 0) + rate) + (rate * (now - last)) / 1000;
+            if (this.receiving !== null) this.receiving += (now - last) / 1000;
             last = now;
-            // Without a bandwidth limit, one level per frame keeps the refinement visible.
-            const unlimited = rate === Infinity;
-            if (unlimited) arrived = Infinity;
-            const state = await this.client!.advance(arrived, unlimited ? 1 : Infinity, 100);
-            if (this.stopRequested && !this.file) return;
+            // Decodes all that has arrived, stopping regularly to show it.
+            const decoded = this.stream?.decodeMs ?? 0;
+            const state = await this.client!.advance(allowed, Infinity, slice);
+            if (this.file !== file) return;
+            if (state.finished && this.receiving !== null) this.receiving += (performance.now() - now) / 1000;
             this.show(state);
-            arrived = Math.min(arrived, state.total);
+            slice = Math.max(100, Math.min(600, 1.5 * (performance.now() - now - (state.decodeMs - decoded))));
             if (state.finished) {
-                this.setStatus(`✅ Received in ${((performance.now() - start) / 1000).toFixed(1)} s`);
+                const time = this.receiving === null ? '' : ` in ${formatDuration(this.receiving * 1000)}`;
+                this.setStatus(`✅ Received and displayed${time}, of which ${formatDuration(state.decodeMs)} to decode`);
                 return;
             }
-            if (state.received >= state.total && !unlimited && state.consumed >= state.total) return;
+            this.checkArrival(state);
             await wait(Math.max(0, FRAME_MS - (performance.now() - now)));
         }
+    }
+
+    /** Fails if the next data will never come. */
+    private checkArrival(state: StreamState): void {
+        if (state.networkError && state.waiting) throw new Error(state.networkError);
+        if (state.waiting && state.complete && state.received >= state.total) throw new Error('The compressed file is incomplete');
+    }
+
+    private fail(error: unknown): void {
+        if (!(error instanceof Cancelled)) this.setStatus(`❌ ${messageOf(error)}`);
     }
 
     private async stop(): Promise<void> {
@@ -464,12 +569,12 @@ export class CompressionProject extends BaseProject {
         await this.seeking;
     }
 
-    /** Shows a given level. Calls made while one is running are merged into the last one. */
-    private async seek(level: number): Promise<void> {
+    /** Shows the model after a number of packets. Calls made while one is running are merged into the last one. */
+    private async seek(packets: number): Promise<void> {
         if (!this.file || this.busy) return;
         const header = this.stream?.header;
-        const levels = header ? header.meshPackets + header.texturePackets : Infinity;
-        this.seekTarget = Math.max(0, Math.min(levels, level));
+        const last = header ? header.meshPackets + header.texturePackets : Infinity;
+        this.seekTarget = Math.max(0, Math.min(last, packets));
         this.seeking ??= (async () => {
             this.stopRequested = true;
             await this.playing;
@@ -478,11 +583,16 @@ export class CompressionProject extends BaseProject {
                 const state = await this.client!.seek(target);
                 if (!this.file) break;
                 this.show(state);
-                if (this.seekTarget === target) this.seekTarget = null;
+                if (this.seekTarget !== target) continue;
+                if (state.waiting && !(state.complete && state.received >= state.total)) {
+                    // The rest is still on its way.
+                    this.checkArrival(state);
+                    await wait(FRAME_MS);
+                } else {
+                    this.seekTarget = null;
+                }
             }
-        })().catch((error) => {
-            this.setStatus(`❌ ${messageOf(error)}`);
-        }).finally(() => {
+        })().catch((error) => this.fail(error)).finally(() => {
             this.seeking = null;
             this.seekTarget = null;
             this.settled();
@@ -494,10 +604,12 @@ export class CompressionProject extends BaseProject {
     private async step(direction: 1 | -1): Promise<void> {
         if (!this.stream || this.busy) return;
         const step = this.player!.step;
-        if (step === 'level') {
-            // From the middle of a level, going back returns to its start.
+        this.receiving = null;
+        if (step === 'level' || step === 'wave') {
             const from = this.seekTarget ?? this.stream.level;
-            await this.seek(this.stream.wave && direction < 0 ? from : from + direction);
+            const partial = this.seekTarget === null && this.stream.wave !== null;
+            // From the middle of a wave, going back returns to its start.
+            await this.seek(step === 'level' ? this.player!.neighbour(from, partial, direction) : partial && direction < 0 ? from : from + direction);
             return;
         }
         await this.stop();
@@ -506,7 +618,7 @@ export class CompressionProject extends BaseProject {
         try {
             this.show(await (direction > 0 ? this.client!.expand(step) : this.client!.contract(step)));
         } catch (error) {
-            this.setStatus(`❌ ${messageOf(error)}`);
+            this.fail(error);
         } finally {
             this.stepping = false;
             this.settled();
@@ -535,7 +647,9 @@ export class CompressionProject extends BaseProject {
         this.stream = { ...state, parts: null, textures: [] };
         state.textures.forEach((t) => this.decoded!.setTexture(t));
         if (state.parts) this.decoded!.setParts(state.parts);
-        this.player!.update(state);
+        this.player!.update(state, this.receiving);
+        // A file from the network tells its size with its first bytes.
+        if (this.file?.remote && state.header && !previous?.header) this.frame();
         this.statusBar?.updateStats({ vertices: state.vertices, triangles: state.faces });
         if (previous?.level !== state.level || previous.vertices !== state.vertices) this.error = [];
         if (performance.now() - this.statsTime > 250) this.renderStats();
@@ -644,15 +758,26 @@ export class CompressionProject extends BaseProject {
             ]);
         }
         if (this.file) {
-            const rows: [string, string][] = [['Size', formatBytes(this.file.bytes.length)]];
+            const rows: [string, string][] = [['Size', formatBytes(this.stream?.total ?? 0)]];
             if (this.report) {
                 rows.push(['Mesh', formatBytes(this.report.meshBytes + this.report.headerBytes)]);
                 rows.push(['Textures', formatBytes(this.report.textureBytes)]);
                 rows.push(['Mesh bits per vertex', ((8 * (this.report.meshBytes + this.report.headerBytes)) / Math.max(1, this.report.vertices)).toFixed(1)]);
             }
-            if (this.source) rows.push(['Ratio', `${(this.source.bytes / this.file.bytes.length).toFixed(1)}×`]);
+            if (this.source) rows.push(['Ratio', `${(this.source.bytes / Math.max(1, this.stream?.total ?? 0)).toFixed(1)}×`]);
             add('Compressed', rows);
         }
+        const timing: [string, string][] = [];
+        if (this.source) timing.push(['Loading and analysis', formatDuration(this.source.loadMs)]);
+        if (this.report) {
+            const { ms, phases, vertices } = this.report;
+            const names: Record<string, string> = { preprocess: '– preparation', simplify: '– simplification', encode: '– coding the mesh', texture: '– coding textures', multiplex: '– interleaving' };
+            timing.push(['Compression', formatDuration(ms)]);
+            Object.entries(names).forEach(([key, name]) => { if (phases[key] >= 1) timing.push([name, formatDuration(phases[key])]); });
+            timing.push(['Compression speed', `${n(Math.round(vertices / (ms / 1000)))} vertices/s`]);
+        }
+        if (this.stream?.finished) timing.push(['Decompression', formatDuration(this.stream.decodeMs)]);
+        if (timing.length) add('Time', timing);
         if (this.stream?.header) {
             const s = this.stream;
             add('Displayed level', [
@@ -733,6 +858,18 @@ export class CompressionProject extends BaseProject {
 
 function countTriangles(parts: { indices: Uint32Array }[]): number {
     return parts.reduce((n, p) => n + p.indices.length / 3, 0);
+}
+
+/** Decodes a compressed example into the OBJ file that it stands for. */
+async function unpack(file: File): Promise<File> {
+    const client = new CompressionClient();
+    try {
+        await client.open(new Uint8Array(await file.arrayBuffer()));
+        await client.seek(Infinity);
+        return new File([await client.exportObj()], file.name.replace(/\.plyc$/i, '.obj'));
+    } finally {
+        client.terminate();
+    }
 }
 
 async function download(blob: Blob, name: string): Promise<void> {

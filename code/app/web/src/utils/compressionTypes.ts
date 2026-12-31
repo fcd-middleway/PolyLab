@@ -63,7 +63,9 @@ export interface CompressOptions {
 }
 
 export interface CompressionReport {
-    vertices: number; faces: number; waves: number; packets: number;
+    vertices: number; faces: number; waves: number; levels: number; packets: number;
+    /** Duration of each phase, in milliseconds. */
+    phases: Record<string, number>;
     headerBytes: number; meshBytes: number; textureBytes: number; totalBytes: number;
 }
 
@@ -71,6 +73,8 @@ export interface StreamHeader {
     vertices: number; faces: number;
     meshPackets: number; waves: number; texturePackets: number;
     lossless: boolean;
+    /** Packets applied at the end of each level of detail, in increasing order. */
+    levels: number[];
     positionBits: number; uvBits: number; hasUv: boolean;
     min: number[]; max: number[];
     textures: string[];
@@ -82,6 +86,12 @@ export interface StreamState {
     size: [number, number, number];
     /** Bytes: whole file, arrived, used by the displayed level. */
     total: number; received: number; consumed: number;
+    /** Decoding stopped for lack of data. */
+    waiting: boolean;
+    /** Whether everything has arrived from the network, and what went wrong with it. */
+    complete: boolean; networkError: string;
+    /** Time spent decoding up to this state, without display. */
+    decodeMs: number;
     /** Number of packets applied: meshDone + textureDone. */
     level: number; meshDone: number; textureDone: number;
     /** Vertices split and to split in the current wave, or null between two waves. */

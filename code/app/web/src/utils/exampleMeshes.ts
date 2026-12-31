@@ -7,6 +7,10 @@ export interface ExampleMesh {
     /** What makes it interesting for compression. */
     traits: string;
     files: () => Promise<File[]>;
+    /** Stored compressed: decoded first, to serve as a mesh to compress. */
+    packed?: boolean;
+    /** Compressed file to stream from its address, instead of `files`. */
+    url?: () => Promise<string>;
 }
 
 const ASSETS = import.meta.glob([
@@ -16,6 +20,10 @@ const ASSETS = import.meta.glob([
     '../../../../../test-assets/examples/*.{obj,plyc}',
 ], { query: '?url', import: 'default' }) as Record<string, () => Promise<string>>;
 
+const address = (part: string) => async () => {
+    const [, url] = Object.entries(ASSETS).find(([path]) => path.includes(part))!;
+    return new URL(await url(), document.baseURI).href;
+};
 const fetched = (part: string) => () => Promise.all(Object.entries(ASSETS).filter(([path]) => path.includes(part)).map(async ([path, url]) => {
     const response = await fetch(await url());
     if (!response.ok) throw new Error(`Cannot load ${path}`);
@@ -163,7 +171,8 @@ function swarm(b: Builder): void {
 export const EXAMPLES: ExampleMesh[] = [
     { id: 'wall-e', icon: '🤖', name: 'Wall-E', traits: 'Textured, 121 separate parts, some non-manifold', files: fetched('/wall-e/') },
     { id: 'dragon', icon: '🐉', name: 'Dragon, 23k vertices', traits: 'Scanned object, triangles, with non-manifold edges', files: fetched('dragon-23k') },
-    { id: 'dragon-full', icon: '🐲', name: 'Dragon, 437k vertices', traits: 'Large mesh, already compressed (33 MB → 859 KB): streaming only', files: fetched('dragon-437k') },
+    { id: 'dragon-large', icon: '🐲', name: 'Dragon, 401k vertices', traits: 'Large mesh to compress (coordinates already rounded to 12 bits)', files: fetched('dragon-437k'), packed: true },
+    { id: 'dragon-stream', icon: '📡', name: 'Large dragon, compressed', traits: 'Already compressed (33 MB → 859 KB), streamed from its web address', files: fetched('dragon-437k'), url: address('dragon-437k') },
     { id: 'knot', icon: '🪢', name: 'Knot', traits: 'Quads, closed surface with one handle', files: generated('knot', knot) },
     { id: 'honeycomb', icon: '🐝', name: 'Honeycomb', traits: 'Hexagons, open surface with holes', files: generated('honeycomb', honeycomb) },
     { id: 'klein', icon: '🍶', name: 'Klein bottle', traits: 'Closed surface with a single side', files: generated('klein-bottle', klein) },

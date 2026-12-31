@@ -9,6 +9,7 @@ pub mod entropy;
 pub mod types;
 pub mod aif;
 pub mod decimation;
+pub mod progressive;
 pub mod wasm_api;
 
 // Re-export main types

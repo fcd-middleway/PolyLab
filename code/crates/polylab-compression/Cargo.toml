@@ -9,6 +9,7 @@ license.workspace = true
 polylab-core = { path = "../polylab-core" }
 glam.workspace = true
 slotmap = "1.0"
+smallvec = "1.13"
 rand = "0.8"
 getrandom = { version = "0.2", features = ["js"] }
 

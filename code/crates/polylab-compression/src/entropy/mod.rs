@@ -8,3 +8,5 @@ pub mod bitstream;
 
 pub use arithmetic::{ArithmeticDecoder, ArithmeticEncoder, Context};
 pub use bitstream::{BitReader, BitWriter};
+
+pub mod binary;

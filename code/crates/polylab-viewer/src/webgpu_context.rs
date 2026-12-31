@@ -89,7 +89,11 @@ impl WebGpuContext {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Main Device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                // Large meshes need all the buffer size that the GPU offers
+                required_limits: wgpu::Limits {
+                    max_buffer_size: adapter.limits().max_buffer_size,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .await
@@ -164,7 +168,11 @@ impl WebGpuContext {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Main Device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                // Large meshes need all the buffer size that the GPU offers
+                required_limits: wgpu::Limits {
+                    max_buffer_size: adapter.limits().max_buffer_size,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .await

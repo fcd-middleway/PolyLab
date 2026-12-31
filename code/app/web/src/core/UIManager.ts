@@ -147,7 +147,7 @@ export class UIManager {
 
         // Configure FILE section callbacks (project-specific)
         if (config.fileCallbacks) {
-            this.toolbar.configureFileCallbacks(config.fileCallbacks);
+            this.toolbar.configureFileCallbacks({ onFiles: null, accept: '.obj', ...config.fileCallbacks });
         } else if (config.dropZone?.enabled) {
             // Legacy: convert dropZone to fileCallbacks
             this.toolbar.configureFileCallbacks({

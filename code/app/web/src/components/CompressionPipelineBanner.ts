@@ -1,10 +1,12 @@
+import { EXAMPLES } from '../utils/exampleMeshes';
 import type { UIComponent } from '../types/ui.types';
 import { appLogger } from '../utils/logger';
+import { escapeHtml } from '../utils/format';
 
 /**
  * Stage status indicator
  */
-export type StageStatus = 'pending' | 'active' | 'completed' | 'failed';
+export type StageStatus = 'pending' | 'active' | 'completed' | 'failed' | 'skipped';
 
 /**
  * Pipeline stage definition for compression
@@ -25,16 +27,13 @@ export interface BatchTestResult {
     success: boolean;
     failedStage?: string;
     error?: string;
-    stats?: {
-        vertices: number;
-        faces: number;
-        edges: number;
-    };
+    /** One line on what was measured */
+    summary?: string;
 }
 
 /**
  * CompressionPipelineBanner - Pipeline for mesh compression workflow
- * Displays stages: Load → AIF → Pre-process → Simplify → Export
+ * Displays stages: Load → Pre-process → Compress → Stream → Export
  */
 export class CompressionPipelineBanner implements UIComponent {
     element: HTMLElement;
@@ -47,11 +46,12 @@ export class CompressionPipelineBanner implements UIComponent {
     private onStageSelectCallback: ((stageId: string) => void) | null = null;
     private onExecuteCallback: (() => void) | null = null;
     private onExecuteAllCallback: (() => void) | null = null;
-    private onBatchTestCallback: ((targetStage: string) => void) | null = null;
+    private onBatchTestCallback: (() => void) | null = null;
+    private onExampleCallback: ((id: string) => void) | null = null;
 
     constructor() {
-        this.element = this.createElement();
         this.initializeStages();
+        this.element = this.createElement();
         this.attachEventListeners();
         this.render();
     }
@@ -61,41 +61,11 @@ export class CompressionPipelineBanner implements UIComponent {
      */
     private initializeStages(): void {
         this.stages = [
-            { 
-                id: 'load', 
-                name: 'Load Mesh', 
-                icon: '📂', 
-                status: 'pending',
-                description: 'Load OBJ file from disk'
-            },
-            { 
-                id: 'aif', 
-                name: 'Convert AIF', 
-                icon: '🔄', 
-                status: 'pending',
-                description: 'Convert mesh to AIF data structure'
-            },
-            { 
-                id: 'preprocess', 
-                name: 'Pre-process', 
-                icon: '🔍', 
-                status: 'pending',
-                description: 'Topology analysis, manifold detection, validation'
-            },
-            { 
-                id: 'simplify', 
-                name: 'Simplify', 
-                icon: '⚡', 
-                status: 'pending',
-                description: 'Progressive edge collapse simplification'
-            },
-            { 
-                id: 'export', 
-                name: 'Export', 
-                icon: '💾', 
-                status: 'pending',
-                description: 'Export simplified mesh (OBJ/compressed)'
-            }
+            { id: 'load', name: 'Load', icon: '📂', status: 'pending', description: 'Load a mesh, or a compressed file' },
+            { id: 'preprocess', name: 'Pre-process', icon: '🔍', status: 'pending', description: 'Clean the mesh and analyse its topology' },
+            { id: 'compress', name: 'Compress', icon: '🗜️', status: 'pending', description: 'Code the mesh and its textures progressively' },
+            { id: 'stream', name: 'Stream', icon: '📡', status: 'pending', description: 'Decode the compressed file progressively' },
+            { id: 'export', name: 'Export', icon: '💾', status: 'pending', description: 'Download the compressed file or the displayed level' },
         ];
         // Select first stage by default
         this.selectedStageId = 'load';
@@ -118,9 +88,13 @@ export class CompressionPipelineBanner implements UIComponent {
                     </button>
                 </div>
                 <div class="pipeline-actions">
+                    <select class="batch-select" id="example-select" aria-label="Example models">
+                        <option value="">Choose an example…</option>
+                        ${EXAMPLES.map((e) => `<option value="${e.id}" title="${e.traits}">${e.icon} ${e.name}</option>`).join('')}
+                    </select>
                     <button class="pipeline-btn pipeline-btn-primary" id="execute-stage-btn">
                         <span class="btn-icon">▶️</span>
-                        <span class="btn-text">Execute Stage</span>
+                        <span class="btn-text" id="execute-stage-label">Run stage</span>
                     </button>
                     <button class="pipeline-btn pipeline-btn-accent" id="execute-all-btn">
                         <span class="btn-icon">⏭️</span>
@@ -133,10 +107,7 @@ export class CompressionPipelineBanner implements UIComponent {
             </div>
             <div class="pipeline-batch-section" id="batch-section" style="display: none;">
                 <div class="batch-controls">
-                    <label for="target-stage-select">Run until stage:</label>
-                    <select id="target-stage-select" class="batch-select">
-                        ${this.stages.map(s => `<option value="${s.id}">${s.name}</option>`).join('')}
-                    </select>
+                    <label>Compress, stream and compare every test mesh of the repository</label>
                     <button class="batch-btn" id="batch-test-btn">
                         <span class="btn-icon">🧪</span>
                         <span class="btn-text">Run Batch Test</span>
@@ -189,11 +160,11 @@ export class CompressionPipelineBanner implements UIComponent {
         // Batch test button
         const batchTestBtn = this.element.querySelector('#batch-test-btn');
         batchTestBtn?.addEventListener('click', () => {
-            const targetStageSelect = this.element.querySelector('#target-stage-select') as HTMLSelectElement;
-            const targetStage = targetStageSelect?.value || 'simplify';
-            if (this.onBatchTestCallback) {
-                this.onBatchTestCallback(targetStage);
-            }
+            this.onBatchTestCallback?.();
+        });
+        this.element.querySelector<HTMLSelectElement>('#example-select')?.addEventListener('change', (e) => {
+            const select = e.target as HTMLSelectElement;
+            if (select.value) this.onExampleCallback?.(select.value);
         });
     }
 
@@ -214,7 +185,7 @@ export class CompressionPipelineBanner implements UIComponent {
                     <button 
                         class="pipeline-stage ${isSelected ? 'selected' : ''} ${stage.status}"
                         data-stage-id="${stage.id}"
-                        title="${stage.description}"
+                        title="${stage.description}${stage.status === 'skipped' ? ' (already done in this file)' : ''}"
                     >
                         <div class="stage-icon">${stage.icon}</div>
                         <div class="stage-name">${stage.name}</div>
@@ -226,6 +197,9 @@ export class CompressionPipelineBanner implements UIComponent {
         }).join('');
 
         container.innerHTML = stagesHTML;
+        const selected = this.stages.find((s) => s.id === this.selectedStageId);
+        const label = this.element.querySelector('#execute-stage-label');
+        if (label && selected) label.textContent = `Run: ${selected.name}`;
 
         // Attach click handlers to stages
         container.querySelectorAll('.pipeline-stage').forEach(stageEl => {
@@ -247,8 +221,9 @@ export class CompressionPipelineBanner implements UIComponent {
     private getStatusIcon(status: StageStatus): string {
         switch (status) {
             case 'completed': return '✓';
-            case 'active': return '⏸';
+            case 'active': return '…';
             case 'failed': return '✗';
+            case 'skipped': return '–';
             case 'pending': return '○';
             default: return '○';
         }
@@ -266,6 +241,12 @@ export class CompressionPipelineBanner implements UIComponent {
         }
 
         appLogger.debug('Stage selected', { stageId });
+    }
+
+    /** Shows which example is loaded, or none. */
+    setExample(id: string | null): void {
+        const select = this.element.querySelector<HTMLSelectElement>('#example-select');
+        if (select) select.value = id ?? '';
     }
 
     /**
@@ -324,16 +305,12 @@ export class CompressionPipelineBanner implements UIComponent {
                     <div class="batch-result-item ${result.success ? 'success' : 'failed'}">
                         <div class="result-header">
                             <span class="result-icon">${result.success ? '✓' : '✗'}</span>
-                            <span class="result-name">${result.meshName}</span>
+                            <span class="result-name">${escapeHtml(result.meshName)}</span>
                             ${!result.success ? `<span class="result-stage">Failed at: ${result.failedStage}</span>` : ''}
                         </div>
-                        ${result.stats ? `
-                            <div class="result-stats">
-                                ${result.stats.vertices} vertices, ${result.stats.faces} faces, ${result.stats.edges} edges
-                            </div>
-                        ` : ''}
+                        ${result.summary ? `<div class="result-stats">${escapeHtml(result.summary)}</div>` : ''}
                         ${result.error ? `
-                            <div class="result-error">${result.error}</div>
+                            <div class="result-error">${escapeHtml(result.error)}</div>
                         ` : ''}
                     </div>
                 `).join('')}
@@ -372,8 +349,18 @@ export class CompressionPipelineBanner implements UIComponent {
         this.onExecuteAllCallback = callback;
     }
 
-    onBatchTest(callback: (targetStage: string) => void): void {
+    onBatchTest(callback: () => void): void {
         this.onBatchTestCallback = callback;
+    }
+
+    onExample(callback: (id: string) => void): void {
+        this.onExampleCallback = callback;
+    }
+
+    /** Fraction done of the running stage, in its button; null once finished */
+    setProgress(fraction: number | null): void {
+        const button = this.element.querySelector<HTMLElement>('.pipeline-stage.active');
+        if (button) button.style.setProperty('--progress', `${Math.round((fraction ?? 0) * 100)}%`);
     }
 
     destroy(): void {

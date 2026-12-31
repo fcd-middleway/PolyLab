@@ -640,6 +640,12 @@ impl ViewerHandle {
         self.renderer.camera_center_on_meshes()
     }
     
+    /// Center camera on a box, for a model that is not fully loaded yet
+    #[wasm_bindgen]
+    pub fn center_on_box(&mut self, min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32) {
+        self.renderer.camera_center_on_box(glam::Vec3::new(min_x, min_y, min_z), glam::Vec3::new(max_x, max_y, max_z));
+    }
+
     /// Get the point the camera is currently looking at
     ///
     /// Returns [x, y, z] as a JavaScript array.
@@ -912,6 +918,49 @@ impl ViewerHandle {
         log::debug!("Mesh data: {} vertices, {} faces", vertices.len() / 3, faces.len() / 3);
         
         polylab_compression::CompressionHandle::new(mesh_id, vertices, faces)
+    }
+
+    /// Add or update a mesh drawn with a texture (see `set_mesh_texture`)
+    ///
+    /// Arrays are flat: 3 floats per position and normal, 2 per texture coordinate (origin
+    /// at the top left), 3 indices per triangle. Updating an existing textured mesh keeps
+    /// its transform, visibility and texture.
+    #[wasm_bindgen]
+    pub fn set_textured_mesh(
+        &mut self,
+        mesh_id: &str,
+        positions: &[f32],
+        normals: &[f32],
+        uvs: &[f32],
+        indices: &[u32],
+    ) -> Result<(), JsValue> {
+        let n = positions.len() / 3;
+        if normals.len() != n * 3 || uvs.len() != n * 2 || indices.len() % 3 != 0 || indices.iter().any(|&i| i as usize >= n) {
+            return Err(JsValue::from_str("Inconsistent mesh arrays"));
+        }
+        let mesh = polylab_core::Mesh {
+            vertices: (0..n)
+                .map(|i| polylab_core::Vertex {
+                    position: glam::Vec3::from_slice(&positions[i * 3..]),
+                    normal: Some(glam::Vec3::from_slice(&normals[i * 3..])),
+                    tex_coords: Some((uvs[i * 2], uvs[i * 2 + 1])),
+                    color: Some(glam::Vec3::ONE),
+                })
+                .collect(),
+            faces: indices.chunks_exact(3).map(|t| polylab_core::Face { vertices: [t[0] as usize, t[1] as usize, t[2] as usize] }).collect(),
+        };
+        self.renderer.set_textured_mesh(mesh_id, mesh);
+        Ok(())
+    }
+
+    /// Set the texture of a mesh created with `set_textured_mesh`
+    #[wasm_bindgen]
+    pub fn set_mesh_texture(&mut self, mesh_id: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), JsValue> {
+        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+            return Err(JsValue::from_str("Texture size does not match its data"));
+        }
+        self.renderer.set_mesh_texture(mesh_id, width, height, rgba);
+        Ok(())
     }
 
     /// Update an existing mesh with new geometry

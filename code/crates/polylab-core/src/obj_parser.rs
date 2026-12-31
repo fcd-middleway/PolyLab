@@ -135,11 +135,8 @@ pub fn parse_obj(content: &str) -> Result<Mesh, ObjParseError> {
                     return Err(ObjParseError::InvalidFace(line.to_string(), line_num + 1));
                 }
                 
-                // Parse first 3 vertices (triangulate if more)
-                let mut face_vertices = [0usize; 3];
-                
-                for i in 0..3 {
-                    let vertex_str = parts[i + 1];
+                let mut polygon = Vec::with_capacity(parts.len() - 1);
+                for vertex_str in &parts[1..] {
                     let vertex_idx = parse_face_vertex(vertex_str)
                         .map_err(|_| ObjParseError::InvalidFace(line.to_string(), line_num + 1))?;
                     
@@ -147,16 +144,12 @@ pub fn parse_obj(content: &str) -> Result<Mesh, ObjParseError> {
                     if vertex_idx < 1 || vertex_idx > vertices.len() {
                         return Err(ObjParseError::InvalidVertexIndex(vertex_idx, line_num + 1));
                     }
-                    
-                    face_vertices[i] = vertex_idx - 1; // Convert to 0-based
+                    polygon.push(vertex_idx - 1); // Convert to 0-based
                 }
                 
-                faces.push(Face { vertices: face_vertices });
-                
-                // TODO: Handle quads and n-gons (triangulate them)
-                if parts.len() > 4 {
-                    // For now, skip additional vertices
-                    // Future: triangulate polygon properly
+                // Fan triangulation. `PolyMesh` keeps the polygons for compression.
+                for i in 1..polygon.len() - 1 {
+                    faces.push(Face { vertices: [polygon[0], polygon[i], polygon[i + 1]] });
                 }
             }
             
@@ -204,6 +197,13 @@ mod tests {
         assert_eq!(mesh.vertices.len(), 3);
         assert_eq!(mesh.faces.len(), 1);
         assert_eq!(mesh.faces[0].vertices, [0, 1, 2]);
+    }
+
+    #[test]
+    fn test_parse_quad_gives_two_triangles() {
+        let mesh = parse_obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4").unwrap();
+        assert_eq!(mesh.faces.len(), 2);
+        assert_eq!(mesh.faces[1].vertices, [0, 2, 3]);
     }
 
     #[test]

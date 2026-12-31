@@ -369,3 +369,257 @@
 .btn-text {
     line-height: 1;
 }
+
+.pipeline-stage.active {
+    background-image: linear-gradient(90deg, rgba(74, 158, 255, 0.35) var(--progress, 0%), transparent var(--progress, 0%));
+}
+
+.pipeline-actions .pipeline-btn:not(.pipeline-btn-primary):not(.pipeline-btn-accent) {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+}
+
+/* ===========================
+   Player
+   =========================== */
+
+.compression-player {
+    background: var(--bg-tertiary);
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+
+.player-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.player-btn {
+    flex: none;
+    min-width: 32px;
+    height: 28px;
+    padding: 0 6px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.player-btn:hover {
+    border-color: var(--accent-color);
+}
+
+.player-btn-main {
+    min-width: 44px;
+    background: var(--accent-color);
+    color: white;
+}
+
+.player-track {
+    position: relative;
+    flex: 1;
+    min-width: 80px;
+    display: flex;
+    align-items: center;
+    margin: 0 8px;
+}
+
+.player-track input {
+    position: relative;
+    width: 100%;
+    margin: 0;
+    accent-color: var(--accent-color);
+}
+
+.player-received {
+    position: absolute;
+    left: 0;
+    bottom: -3px;
+    height: 2px;
+    border-radius: 1px;
+    background: #10b981;
+}
+
+.player-rate {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.player-rate .batch-select {
+    padding: 4px 6px;
+    font-size: 12px;
+}
+
+.player-info {
+    margin-top: 6px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+}
+
+/* ===========================
+   Stage parameters
+   =========================== */
+
+.compression-stage-parameters h4 {
+    margin: 0 0 8px;
+    font-size: 14px;
+    color: var(--text-primary);
+}
+
+.compression-stage-parameters .param-description,
+.compression-stage-parameters .param-hint {
+    margin: 0 0 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+}
+
+.compression-stage-parameters .param-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
+    font-size: 13px;
+    color: var(--text-primary);
+}
+
+.compression-stage-parameters .param-slider {
+    flex: none;
+}
+
+.compression-stage-parameters .param-select {
+    flex: none;
+    padding: 6px 8px;
+    font-size: 13px;
+}
+
+.compression-stage-parameters .param-check {
+    flex-direction: row;
+    align-items: center;
+    cursor: pointer;
+}
+
+.compression-stats-container {
+    margin-top: 12px;
+}
+
+.stored-files,
+.stats-parts ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.stored-files li {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 4px;
+}
+
+.stored-files button,
+.stats-parts button {
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 6px 8px;
+    cursor: pointer;
+}
+
+.stored-files button:hover,
+.stats-parts button:hover {
+    border-color: var(--accent-color);
+}
+
+.stored-open {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.stored-open span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.stats-parts summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--text-primary);
+}
+
+.stats-parts ul {
+    margin-top: 8px;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+.stats-parts button {
+    width: 100%;
+    margin-bottom: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: left;
+}
+
+.stats-parts button span:last-child,
+.stats-parts p {
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.example-open {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: left;
+}
+
+.example-open span:last-child {
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+/* Narrow windows, such as a preview pane */
+.player-row {
+    flex-wrap: wrap;
+}
+
+.player-track {
+    flex-basis: 200px;
+}
+
+.pipeline-actions {
+    flex-wrap: wrap;
+}
+
+.pipeline-stage.skipped { opacity: 0.55; }
+
+.stream-url { display: flex; gap: 6px; margin-bottom: 6px; }
+.stream-url input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 8px;
+    font: inherit;
+    color: inherit;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+}
+.stream-url button { padding: 6px 12px; cursor: pointer; color: var(--text-primary); background: var(--bg-tertiary); border: 1px solid var(--border-color); border-radius: 4px; }

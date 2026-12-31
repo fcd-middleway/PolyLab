@@ -7,7 +7,7 @@
         "dev": "vite",
         "build": "vite build",
         "preview": "vite preview",
-        "build:wasm": "cd ../../crates/polylab-viewer && wasm-pack build --target web --dev"
+        "build:wasm": "cd ../../crates && for c in viewer terrain rover; do wasm-pack build polylab-$c --target web --release || exit 1; done && wasm-pack build polylab-compression --target web --release -- --features wasm"
     },
     "devDependencies": {
         "typescript": "^5.4.5",

@@ -24,10 +24,8 @@ if ! rustup target list | grep -q "wasm32-unknown-unknown (installed)"; then
     rustup target add wasm32-unknown-unknown
 fi
 
-echo "🔨 Building polylab-viewer (Rust → WASM)..."
-cd code/crates/polylab-viewer
-wasm-pack build --target web --dev
-cd ../../..
+echo "🔨 Building the Rust crates (Rust → WASM)..."
+(cd code/app/web && npm run build:wasm)
 
 echo ""
 echo "✅ WASM build complete!"

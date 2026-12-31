@@ -19,6 +19,7 @@ export class FileToolbar implements UIComponent {
     // Callbacks
     private onFileLoad: ((content: string, filename: string) => Promise<void>) | null = null;
     private onFileError: ((error: string) => void) | null = null;
+    private onFiles: ((files: File[]) => Promise<void>) | null = null;
     private onExportScene: (() => void) | null = null;
     private onImportScene: ((bytes: Uint8Array) => void) | null = null;
 
@@ -68,7 +69,9 @@ export class FileToolbar implements UIComponent {
         this.fileInput.addEventListener('change', (e) => {
             const target = e.target as HTMLInputElement;
             const file = target.files?.[0];
-            if (file && this.onFileLoad) {
+            if (file && this.onFiles) {
+                void this.onFiles(Array.from(target.files!));
+            } else if (file && this.onFileLoad) {
                 file.text()
                     .then(content => this.onFileLoad!(content, file.name))
                     .catch(error => this.onFileError?.(error));
@@ -136,8 +139,17 @@ export class FileToolbar implements UIComponent {
         onError?: (error: string) => void;
         onExport?: () => void;
         onImport?: (bytes: Uint8Array) => void;
+        onFiles?: ((files: File[]) => Promise<void>) | null;
+        accept?: string;
     }): void {
         // Update callbacks
+        if (callbacks.onFiles !== undefined) {
+            this.onFiles = callbacks.onFiles;
+            if (this.fileInput) this.fileInput.multiple = !!callbacks.onFiles;
+        }
+        if (callbacks.accept !== undefined && this.fileInput) {
+            this.fileInput.accept = callbacks.accept;
+        }
         if (callbacks.onLoad !== undefined) {
             this.onFileLoad = callbacks.onLoad;
         }
@@ -165,7 +177,7 @@ export class FileToolbar implements UIComponent {
                     this.onFileError(error);
                 }
             };
-            setupDropZone(this.dropZoneElement, loadWrapper, errorWrapper);
+            setupDropZone(this.dropZoneElement, loadWrapper, errorWrapper, () => this.onFiles);
             this.dropZoneConfigured = true;
         }
         

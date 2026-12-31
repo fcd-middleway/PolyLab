@@ -1,15 +1,17 @@
 /**
  * Compression Project
- * 
- * Progressive mesh compression and decompression visualization.
- * Load meshes, compress them, and visualize compression results.
- * 
+ *
+ * Progressive compression of any surface mesh, with its textures, and streaming of the
+ * compressed file: the model appears at once and sharpens as bytes arrive.
+ *
  * Pipeline stages:
- * 1. Load: Load OBJ file
- * 2. AIF: Convert to Already-Indexed Format
- * 3. Pre-process: Topology analysis and validation
- * 4. Simplify: Progressive edge collapse
- * 5. Export: Export simplified mesh
+ * 1. Load: OBJ (with MTL and images), or a compressed PLYC file
+ * 2. Pre-process: cleaning and topology report
+ * 3. Compress: progressive coding
+ * 4. Stream: progressive decoding
+ * 5. Export: compressed file, or the displayed level as OBJ
+ *
+ * The codec runs in a Web Worker (see CompressionClient).
  */
 
 import { BaseProject } from '../core/BaseProject';
@@ -18,39 +20,69 @@ import type { ScenePanel } from '../components/ScenePanel';
 import type { PropertiesPanel } from '../components/PropertiesPanel';
 import type { StatusBar } from '../components/StatusBar';
 import { CompressionPipelineBanner } from '../components/CompressionPipelineBanner';
-import { CompressionStageParameters } from '../components/CompressionStageParameters';
 import type { BatchTestResult } from '../components/CompressionPipelineBanner';
-import { appLogger, meshLogger } from '../utils/logger';
+import { CompressionPlayer } from '../components/CompressionPlayer';
+import { CompressionStageParameters } from '../components/CompressionStageParameters';
+import { Cancelled, CompressionClient, OutOfMemory } from '../utils/compressionClient';
+import type { CompressionReport, LoadedSource, StreamState } from '../utils/compressionTypes';
+import { deleteFile, listFiles, readFile, saveFile } from '../utils/compressedLibrary';
+import { EXAMPLES } from '../utils/exampleMeshes';
+import { ViewerModel } from '../utils/viewerModel';
+import { escapeHtml, formatBytes, formatDuration } from '../utils/format';
+import { meshLogger } from '../utils/logger';
+
+/** Compression takes about 700 bytes per vertex, and WASM stops at 4 GB. */
+const BROWSER_VERTICES = 5_500_000;
+
+/** Repository meshes used by the batch test, loaded on demand. */
+const TEST_ASSETS = import.meta.glob('../../../../../test-assets/compression/**/*.obj', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
+
+const ORIGINAL_ID = 'compression-original';
+const DECODED_ID = 'compression-decoded';
+const FRAME_MS = 40;
+
+type Source = { name: string; bytes: number; loadMs: number } & Pick<LoadedSource, 'info' | 'missing' | 'size' | 'preview'>;
+type ViewMode = 'result' | 'original' | 'compare';
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export class CompressionProject extends BaseProject {
     private scenePanel: ScenePanel | null = null;
     private detailsPanel: PropertiesPanel | null = null;
     private statusBar: StatusBar | null = null;
-    private pipelineBanner: CompressionPipelineBanner | null = null;
-    private stageParameters: CompressionStageParameters | null = null;
-    
-    private currentMeshId: string | null = null;
-    private currentFilename: string | null = null;
-    private currentMeshContent: string | null = null; // OBJ content for re-processing
-    private isCompressed: boolean = false;
-    private compressionHandle: any = null; // CompressionHandle from WASM
-    private currentMetric: string = 'EdgeLength'; // Default metric
-    
-    // Pipeline state tracking
-    private pipelineState = {
-        loaded: false,
-        aifConverted: false,
-        preprocessed: false,
-        simplified: false,
-        exported: false
-    };
-    
-    // Render modes
-    private renderModes = {
-        solid: true,
-        wireframe: false,
-        vertices: false
-    };
+    private banner: CompressionPipelineBanner | null = null;
+    private parameters: CompressionStageParameters | null = null;
+    private player: CompressionPlayer | null = null;
+    private statsElement = document.createElement('div');
+
+    private client: CompressionClient | null = null;
+    private original: ViewerModel | null = null;
+    private decoded: ViewerModel | null = null;
+
+    private source: Source | null = null;
+    /** The bytes stay in the worker when the file comes from a web address. */
+    private file: { name: string; bytes: Uint8Array | null; remote: boolean } | null = null;
+    private report: (CompressionReport & { ms: number }) | null = null;
+    private stream: StreamState | null = null;
+    /** `[rms, max]` of the displayed level. */
+    private error: number[] = [];
+    private viewMode: ViewMode = 'result';
+
+    private busy = false;
+    private running: Promise<unknown> = Promise.resolve();
+    /** Number of the last model asked for: slower requests made before it are dropped. */
+    private request = 0;
+    /** Time spent receiving the file since it was streamed from the start. */
+    private receiving: number | null = null;
+    private playing: Promise<void> | null = null;
+    private stopRequested = false;
+    private seekTarget: number | null = null;
+    private seeking: Promise<void> | null = null;
+    private errorTimer = 0;
+    private stepping = false;
+    private statsTime = 0;
+    private partsOpen = false;
 
     getId(): string {
         return 'compression';
@@ -64,10 +96,12 @@ export class CompressionProject extends BaseProject {
         return {
             name: 'Mesh Compression',
             icon: '📦',
-            
+
             fileCallbacks: {
-                onLoad: (content: string, filename: string) => this.loadMesh(content, filename),
-                onError: (error: Error) => this.handleLoadError(error)
+                onLoad: async (content, filename) => { this.request++; await this.openFiles([new File([content], filename)]); },
+                onError: (error) => this.setStatus(`❌ ${messageOf(error)}`),
+                onFiles: (files) => { this.request++; return this.openFiles(files); },
+                accept: '.obj,.mtl,.plyc,.png,.jpg,.jpeg,.webp,.bmp'
             },
 
             // NOTE: viewCallbacks are now configured globally in UIManager.setViewer()
@@ -78,38 +112,25 @@ export class CompressionProject extends BaseProject {
                     id: 'simplify-mesh',
                     icon: '⚡',
                     tooltip: 'Simplify Mesh',
-                    action: () => this.compressMesh()
+                    action: () => { void this.simplify(); }
                 },
                 {
                     id: 'reset-mesh',
                     icon: '🔄',
                     tooltip: 'Reset Mesh',
-                    action: () => this.resetMesh()
+                    action: () => { void this.seek(Infinity); }
                 }
             ],
 
             layoutActions: [
-                {
-                    id: 'normal-view',
-                    icon: '🎬',
-                    tooltip: 'Scene',
-                    action: () => { /* Single view mode */ }
-                }
+                { id: 'normal-view', icon: '🎬', tooltip: 'Result', action: () => this.setViewMode('result') },
+                { id: 'original-view', icon: '🔺', tooltip: 'Original', action: () => this.setViewMode('original') },
+                { id: 'compare-view', icon: '⚖️', tooltip: 'Compare', action: () => this.setViewMode('compare') }
             ],
 
             panels: [
-                {
-                    id: 'mesh-list',
-                    title: 'Scenes',
-                    position: 'left',
-                    component: null
-                },
-                {
-                    id: 'compression-details',
-                    title: 'Properties',
-                    position: 'right',
-                    component: null
-                }
+                { id: 'mesh-list', title: 'Scenes', position: 'left', component: null },
+                { id: 'compression-details', title: 'Properties', position: 'right', component: null }
             ]
         };
     }
@@ -121,727 +142,772 @@ export class CompressionProject extends BaseProject {
         this.scenePanel = scenePanel;
         this.detailsPanel = detailsPanel;
         this.statusBar = statusBar;
-        
-        // Create pipeline banner
-        this.pipelineBanner = new CompressionPipelineBanner();
-        
-        // Create stage parameters component
-        this.stageParameters = new CompressionStageParameters();
-        
-        // Register callbacks for banner interactions
-        this.pipelineBanner.onStageSelect((stageId) => {
-            // Show parameters for selected stage
-            if (this.stageParameters) {
-                this.stageParameters.showStage(stageId);
-            }
-            appLogger.debug('Stage selected', { stageId });
+
+        this.parameters = new CompressionStageParameters({
+            onExample: (id) => { void this.loadExample(id); },
+            onOpenStored: (name) => { void this.openStored(name); },
+            onOpenUrl: (url) => { void this.openUrl(url); },
+            onDeleteStored: (name) => { void deleteFile(name).then(() => this.refreshLibrary()); }
         });
-        
-        this.pipelineBanner.onExecute(() => {
-            // Execute current selected stage
-            const stageId = this.pipelineBanner?.getSelectedStageId();
-            if (stageId && this.stageParameters) {
-                const params = this.stageParameters.getStageParameters(stageId);
-                this.executeStage(stageId, params);
-            }
+        this.parameters.showStage('load');
+        this.statsElement.className = 'compression-stats-container';
+        this.statsElement.addEventListener('click', (e) => {
+            const button = (e.target as HTMLElement).closest<HTMLElement>('[data-part]');
+            if (button) this.framePart(Number(button.dataset.part));
         });
-        
-        this.pipelineBanner.onExecuteAll(() => {
-            // Execute all remaining stages
-            this.executeAllStages();
+        this.statsElement.addEventListener('toggle', (e) => {
+            this.partsOpen = (e.target as HTMLDetailsElement).open;
+        }, true);
+
+        this.player = new CompressionPlayer({
+            onPlayPause: () => { void (this.playing ? this.stop() : this.play()); },
+            onStep: (direction) => { void this.step(direction); },
+            onSeek: (packets) => { this.receiving = null; void this.seek(packets); }
         });
-        
-        this.pipelineBanner.onBatchTest((targetStage) => {
-            // Run batch testing on all test assets
-            this.runBatchTest(targetStage);
+
+        this.banner = new CompressionPipelineBanner();
+        this.banner.element.appendChild(this.player.element);
+        this.banner.onStageSelect((stageId) => {
+            this.parameters?.showStage(stageId);
+            this.showProperties();
         });
-        
-        // Show initial stage parameters
-        if (this.stageParameters) {
-            this.stageParameters.showStage('load');
-        }
-        
-        appLogger.debug('Compression pipeline components initialized');
+        this.banner.onExecute(() => {
+            const stageId = this.banner?.getSelectedStageId();
+            if (stageId) void this.executeStage(stageId);
+        });
+        this.banner.onExecuteAll(() => { void this.executeAllStages(); });
+        this.banner.onBatchTest(() => { void this.runBatchTest(); });
+        this.banner.onExample((id) => { void this.loadExample(id); });
     }
 
     async init(viewer: any): Promise<void> {
-        appLogger.info('Initializing Compression project...');
         this.viewer = viewer;
-        
-        // Set up visibility toggle callback
-        if (this.scenePanel) {
-            this.scenePanel.setVisibilityCallback((id: string, visible: boolean) => {
-                viewer.set_mesh_visibility(id, visible);
-                meshLogger.debug('Mesh visibility changed', { meshId: id, visible });
-            });
-        }
-        
-        appLogger.info('Compression project ready');
+        this.client ??= new CompressionClient();
+        this.original = new ViewerModel(viewer, ORIGINAL_ID);
+        this.decoded = new ViewerModel(viewer, DECODED_ID);
+        this.viewMode = 'result';
+
+        this.scenePanel?.setVisibilityCallback((id, visible) => {
+            if (id === ORIGINAL_ID) this.original?.setVisible(visible);
+            else if (id === DECODED_ID) this.decoded?.setVisible(visible);
+            else viewer.set_mesh_visibility(id, visible);
+        });
     }
 
-    update(deltaTime: number): void {
-        // No per-frame updates needed
+    update(_deltaTime: number): void {
+        // Streaming runs at its own pace, see play()
     }
 
     cleanup(): void {
-        appLogger.info('Cleaning up Compression project...');
-        
-        // Remove current mesh if exists
-        if (this.currentMeshId && this.viewer) {
-            this.viewer.remove_mesh(this.currentMeshId);
-            
-            if (this.scenePanel) {
-                this.scenePanel.removeMesh(this.currentMeshId);
-            }
-            
-            this.currentMeshId = null;
-        }
-        
-        this.isCompressed = false;
+        void this.stop();
+        this.clearModels();
+        void this.client?.dispose();
     }
 
     onActivate(): void {
-        appLogger.debug('Compression project activated');
-        
-        // Update status bar
-        if (this.statusBar) {
-            this.statusBar.updateStats({ 
-                status: '📦 Mesh Compression - Select a stage to configure'
-            });
-        }
-        
-        // Inject pipeline banner into permanent container (above canvas-container)
-        // Reuse the terrain-banner-container from Perlin
-        const bannerContainer = document.getElementById('terrain-banner-container');
-        if (bannerContainer && this.pipelineBanner) {
-            bannerContainer.innerHTML = '';
-            bannerContainer.appendChild(this.pipelineBanner.element);
-            appLogger.debug('Compression pipeline banner injected');
-        }
-        
-        // Inject stage parameters into PropertiesPanel
-        if (this.detailsPanel && this.stageParameters) {
-            this.detailsPanel.element.querySelector('.panel-content')!.innerHTML = '';
-            this.detailsPanel.element.querySelector('.panel-content')!.appendChild(this.stageParameters.element);
-            appLogger.debug('Stage parameters injected into PropertiesPanel');
-        }
+        this.setStatus('📦 Mesh Compression - Load a mesh or a compressed file');
+        void this.refreshLibrary();
+
+        // The banner container is shared with Perlin
+        const container = document.getElementById('terrain-banner-container');
+        if (container && this.banner) container.replaceChildren(this.banner.element);
+
+        this.showProperties();
+    }
+
+    /** Puts the settings and measures of this module in the right panel, and opens it. */
+    private showProperties(): void {
+        const panel = this.detailsPanel?.element.querySelector('.panel-content');
+        if (!panel || !this.parameters || !this.banner?.element.isConnected) return;
+        if (this.parameters.element.parentElement !== panel) panel.replaceChildren(this.parameters.element, this.statsElement);
+        if (this.detailsPanel!.isCollapsedState()) this.detailsPanel!.toggle();
     }
 
     onDeactivate(): void {
-        appLogger.debug('Compression project deactivated');
-        
-        // Clear pipeline banner from permanent container
-        const bannerContainer = document.getElementById('terrain-banner-container');
-        if (bannerContainer) {
-            bannerContainer.innerHTML = '';
-        }
-        
-        // Clear PropertiesPanel
-        if (this.detailsPanel) {
-            this.detailsPanel.element.querySelector('.panel-content')!.innerHTML = '';
-        }
+        document.getElementById('terrain-banner-container')?.replaceChildren();
+        this.detailsPanel?.element.querySelector('.panel-content')?.replaceChildren();
     }
 
-    /**
-     * Execute a single stage of the compression pipeline
-     */
-    private async executeStage(stageId: string, params: Record<string, any>): Promise<void> {
-        if (!this.viewer) {
-            throw new Error('Viewer not initialized');
-        }
+    // ========================
+    // Loading
+    // ========================
 
-        meshLogger.info(`Executing stage: ${stageId}`, params);
-
-        // Mark stage as active
-        if (this.pipelineBanner) {
-            this.pipelineBanner.updateStageStatus(stageId, 'active');
-        }
-
-        try {
-            switch (stageId) {
-                case 'load':
-                    // Load stage is triggered by file picker, so this just validates
-                    if (!this.pipelineState.loaded) {
-                        throw new Error('No mesh loaded yet. Use file picker to load an OBJ file.');
-                    }
-                    break;
-                case 'aif':
-                    await this.executeAIFStage();
-                    break;
-                case 'preprocess':
-                    await this.executePreprocessStage();
-                    break;
-                case 'simplify':
-                    await this.executeSimplifyStage(params);
-                    break;
-                case 'export':
-                    await this.executeExportStage(params);
-                    break;
-                default:
-                    throw new Error(`Unknown stage: ${stageId}`);
-            }
-
-            // Mark stage as completed
-            if (this.pipelineBanner) {
-                this.pipelineBanner.updateStageStatus(stageId, 'completed');
-            }
-
-            meshLogger.info(`Stage completed: ${stageId}`);
-        } catch (error) {
-            // Mark stage as failed
-            if (this.pipelineBanner) {
-                this.pipelineBanner.updateStageStatus(stageId, 'failed');
-            }
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            meshLogger.error(`Stage failed: ${stageId}`, { error: errorMsg });
-            this.statusBar?.updateStats({ status: `❌ ${stageId}: ${errorMsg}` });
-            throw error;
-        }
-    }
-
-    /**
-     * Execute all remaining stages
-     */
-    private async executeAllStages(): Promise<void> {
-        meshLogger.info('Executing all stages sequentially');
-
-        const stages = ['load', 'aif', 'preprocess', 'simplify', 'export'];
-        const selectedStageId = this.pipelineBanner?.getSelectedStageId();
-        const startIndex = selectedStageId ? stages.indexOf(selectedStageId) : 0;
-
-        for (let i = startIndex; i < stages.length; i++) {
-            const stageId = stages[i];
-            const params = this.stageParameters?.getStageParameters(stageId) || {};
-            
-            try {
-                await this.executeStage(stageId, params);
-            } catch (error) {
-                // Stop execution on first error
-                meshLogger.error('Pipeline stopped due to error', { stageId });
-                return;
-            }
-        }
-
-        meshLogger.info('All stages completed successfully');
-        this.statusBar?.updateStats({ status: '✅ Pipeline completed' });
-    }
-
-    /**
-     * AIF conversion stage: Convert loaded mesh to Already-Indexed Format
-     */
-    private async executeAIFStage(): Promise<void> {
-        if (!this.pipelineState.loaded || !this.currentMeshContent) {
-            throw new Error('No mesh loaded. Load a mesh first.');
-        }
-
-        meshLogger.debug('Converting mesh to AIF format');
-        this.statusBar?.updateStats({ status: '🔄 Converting to AIF...' });
-
-        // Parse OBJ to get vertices and faces
-        const meshData = this.parseOBJ(this.currentMeshContent);
-        
-        // Load the AIF-based compression WASM module dynamically
-        try {
-            // @ts-ignore - WASM module
-            const compressionWasm = await import('../../../../crates/polylab-compression/pkg/polylab_compression.js');
-            await compressionWasm.default();
-            
-            // Create CompressionHandle with the mesh data
-            // Note: wasm-bindgen constructors use 'new', not '.new()'
-            this.compressionHandle = new compressionWasm.CompressionHandle(
-                this.currentMeshId || 'mesh',
-                meshData.vertices,
-                meshData.faces
-            );
-            
-            const stats = this.compressionHandle.get_stats();
-            this.pipelineState.aifConverted = true;
-            
-            this.statusBar?.updateStats({ 
-                status: '✅ AIF conversion complete',
-                vertices: stats.vertices,
-                triangles: stats.faces
-            });
-            
-            meshLogger.info('AIF conversion successful', { stats });
-        } catch (error) {
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            throw new Error(`AIF conversion failed: ${errorMsg}`);
-        }
-    }
-
-    /**
-     * Pre-process stage: Topology analysis and validation
-     * TODO: Implement actual topology validation (manifold detection, etc.)
-     */
-    private async executePreprocessStage(): Promise<void> {
-        if (!this.pipelineState.aifConverted || !this.compressionHandle) {
-            throw new Error('AIF not converted yet. Convert to AIF first.');
-        }
-
-        meshLogger.debug('Pre-processing mesh (topology analysis, validation)');
-        this.statusBar?.updateStats({ status: '🔍 Pre-processing...' });
-
-        // TODO: Call WASM functions for topology analysis
-        // For now, this is a placeholder
-        
-        // Simulate analysis delay
-        await new Promise(resolve => setTimeout(resolve, 500));
-        
-        this.pipelineState.preprocessed = true;
-        
-        this.statusBar?.updateStats({ 
-            status: '✅ Pre-processing complete (manifold analysis pending)'
-        });
-        
-        meshLogger.info('Pre-processing complete (placeholder)');
-    }
-
-    /**
-     * Simplify stage: Progressive edge collapse simplification
-     */
-    private async executeSimplifyStage(params: Record<string, any>): Promise<void> {
-        if (!this.pipelineState.preprocessed || !this.compressionHandle) {
-            throw new Error('Pre-processing not done yet. Complete pre-processing first.');
-        }
-
-        const targetRatio = params.targetRatio || 0.9;
-        const metric = params.metric || 'EdgeLength';
-        
-        meshLogger.debug('Simplifying mesh', { targetRatio, metric });
-        this.statusBar?.updateStats({ status: '⚡ Simplifying...' });
-        
-        try {
-            // Perform simplification
-            const result = this.compressionHandle.simplify_step(targetRatio, metric);
-            
-            // Convert arrays to TypedArrays
-            const verticesArray = new Float32Array(result.vertices);
-            const facesArray = new Uint32Array(result.faces);
-            
-            // Update viewer with new geometry
-            if (this.currentMeshId) {
-                this.viewer.update_mesh(
-                    this.currentMeshId,
-                    verticesArray,
-                    facesArray
-                );
-            }
-            
-            this.pipelineState.simplified = true;
-            
-            // Display stats
-            this.displayStats(result.stats);
-            
-            const reduction = result.stats.original_vertices - result.stats.vertices;
-            this.statusBar?.updateStats({ 
-                status: `⚡ Simplified: -${reduction} vertices`,
-                vertices: result.stats.vertices,
-                triangles: result.stats.faces
-            });
-            
-            meshLogger.info('Simplification complete', { 
-                vertices: result.stats.vertices,
-                reduction 
-            });
-        } catch (error) {
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            throw new Error(`Simplification failed: ${errorMsg}`);
-        }
-    }
-
-    /**
-     * Export stage: Export simplified mesh
-     */
-    private async executeExportStage(params: Record<string, any>): Promise<void> {
-        if (!this.pipelineState.simplified || !this.compressionHandle) {
-            throw new Error('Mesh not simplified yet. Simplify the mesh first.');
-        }
-
-        const format = params.format || 'obj';
-        
-        meshLogger.debug('Exporting mesh', { format });
-        this.statusBar?.updateStats({ status: '💾 Exporting...' });
-        
-        // TODO: Implement actual export (download OBJ file)
-        // For now, just mark as complete
-        
-        this.pipelineState.exported = true;
-        
-        this.statusBar?.updateStats({ 
-            status: '✅ Export ready (download feature WIP)'
-        });
-        
-        meshLogger.info('Export stage complete (placeholder)');
-    }
-
-    /**
-     * Run batch testing on all test assets
-     */
-    private async runBatchTest(targetStage: string): Promise<void> {
-        meshLogger.info('Starting batch test', { targetStage });
-        this.statusBar?.updateStats({ status: '🧪 Running batch test...' });
-        
-        const results: BatchTestResult[] = [];
-        const testAssets = this.getTestAssets();
-        
-        for (const asset of testAssets) {
-            try {
-                meshLogger.debug('Testing asset', { asset });
-                
-                // Load the test asset
-                const response = await fetch(`/test-assets/compression/${asset.category}/${asset.filename}`);
-                if (!response.ok) {
-                    throw new Error(`Failed to load ${asset.filename}`);
-                }
-                const content = await response.text();
-                
-                // Reset pipeline state
-                this.resetPipelineState();
-                
-                // Load mesh
-                this.currentMeshContent = content;
-                this.currentFilename = asset.filename;
-                this.currentMeshId = `test-${Date.now()}`;
-                this.pipelineState.loaded = true;
-                
-                // Execute stages up to target
-                const stages = ['load', 'aif', 'preprocess', 'simplify', 'export'];
-                const stopIndex = stages.indexOf(targetStage);
-                
-                for (let i = 0; i <= stopIndex; i++) {
-                    const stageId = stages[i];
-                    const params = this.stageParameters?.getStageParameters(stageId) || {};
-                    await this.executeStage(stageId, params);
-                }
-                
-                // Get final stats
-                const stats = this.compressionHandle?.get_stats();
-                
-                results.push({
-                    meshName: asset.filename,
-                    success: true,
-                    stats: stats ? {
-                        vertices: stats.vertices,
-                        faces: stats.faces,
-                        edges: stats.edges
-                    } : undefined
-                });
-                
-            } catch (error) {
-                const errorMsg = error instanceof Error ? error.message : String(error);
-                results.push({
-                    meshName: asset.filename,
-                    success: false,
-                    failedStage: targetStage,
-                    error: errorMsg
-                });
-                meshLogger.error('Batch test failed for asset', { asset, error: errorMsg });
-            }
-        }
-        
-        // Display results
-        if (this.pipelineBanner) {
-            this.pipelineBanner.displayBatchResults(results);
-        }
-        
-        const successCount = results.filter(r => r.success).length;
-        this.statusBar?.updateStats({ 
-            status: `🧪 Batch test complete: ${successCount}/${results.length} passed`
-        });
-        
-        meshLogger.info('Batch test complete', { 
-            total: results.length, 
-            success: successCount, 
-            failed: results.length - successCount 
-        });
-    }
-
-    /**
-     * Get list of test assets for batch testing
-     */
-    private getTestAssets(): Array<{ category: string; filename: string }> {
-        return [
-            // Manifold Simple
-            { category: 'manifold_simple', filename: 'triangle.obj' },
-            { category: 'manifold_simple', filename: 'quad.obj' },
-            { category: 'manifold_simple', filename: 'two_triangles.obj' },
-            { category: 'manifold_simple', filename: 'cube_tris.obj' },
-            { category: 'manifold_simple', filename: 'cube_quads.obj' },
-            { category: 'manifold_simple', filename: 'sphere_low.obj' },
-            // Non-Manifold
-            { category: 'non_manifold', filename: 't_junction.obj' },
-            { category: 'non_manifold', filename: 'pinch_point.obj' },
-            { category: 'non_manifold', filename: 'open_surface.obj' },
-            { category: 'non_manifold', filename: 'multiple_holes.obj' },
-            { category: 'non_manifold', filename: 'wing_edge.obj' },
-            // Degenerate
-            { category: 'degenerate', filename: 'zero_area_face.obj' },
-            { category: 'degenerate', filename: 'zero_length_edge.obj' },
-            { category: 'degenerate', filename: 'isolated_vertex.obj' },
-            // Polygonal
-            { category: 'polygonal', filename: 'pentagon.obj' },
-            { category: 'polygonal', filename: 'hexagon.obj' },
-            { category: 'polygonal', filename: 'quad_strip.obj' },
-            { category: 'polygonal', filename: 'mixed_valence.obj' }
-        ];
-    }
-
-    /**
-     * Reset pipeline state
-     */
-    private resetPipelineState(): void {
-        this.pipelineState = {
-            loaded: false,
-            aifConverted: false,
-            preprocessed: false,
-            simplified: false,
-            exported: false
-        };
-        
-        if (this.pipelineBanner) {
-            this.pipelineBanner.reset();
-        }
-    }
-
-    /**
-     * Parse OBJ content to extract vertices and faces
-     */
-    private parseOBJ(content: string): { vertices: Float32Array; faces: Uint32Array } {
-        const vertices: number[] = [];
-        const faces: number[] = [];
-        
-        const lines = content.split('\n');
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith('v ')) {
-                // Vertex line
-                const parts = trimmed.split(/\s+/);
-                vertices.push(
-                    parseFloat(parts[1]),
-                    parseFloat(parts[2]),
-                    parseFloat(parts[3])
-                );
-            } else if (trimmed.startsWith('f ')) {
-                // Face line
-                const parts = trimmed.split(/\s+/).slice(1);
-                const indices = parts.map(p => {
-                    const idx = parseInt(p.split('/')[0]);
-                    return idx > 0 ? idx - 1 : vertices.length / 3 + idx;
-                });
-                
-                // Triangulate if needed (assuming convex polygons)
-                for (let i = 1; i < indices.length - 1; i++) {
-                    faces.push(indices[0], indices[i], indices[i + 1]);
-                }
-            }
-        }
-        
-        return {
-            vertices: new Float32Array(vertices),
-            faces: new Uint32Array(faces)
-        };
-    }
-
-    /**
-     * Handle mesh file loaded from file picker (inherited from BaseProject)
-     */
     protected async onMeshFileLoaded(content: string, filename: string): Promise<void> {
-        try {
-            appLogger.info('[CompressionProject] Loading mesh from file picker', { filename, size: content.length });
-            this.statusBar?.updateStats({ status: `Loading ${filename}...` });
-            
-            // Remove old mesh if exists
-            if (this.currentMeshId && this.viewer) {
-                this.viewer.remove_mesh(this.currentMeshId);
-                this.scenePanel?.removeMesh(this.currentMeshId);
-            }
-            
-            // Reset pipeline state for new mesh
-            this.resetPipelineState();
-            
-            // Generate unique mesh ID
-            this.currentMeshId = `mesh-${Date.now()}`;
-            this.currentFilename = filename;
-            this.currentMeshContent = content; // Store for re-processing
-            
-            // Load mesh into viewer (display only)
-            this.viewer.load_mesh(this.currentMeshId, content);
-            
-            // Get mesh details
-            const details = this.viewer.mesh_details(this.currentMeshId);
-            const [vertices, triangles, sizeX, sizeY, sizeZ] = details;
-            
-            // Add mesh to scene panel
-            this.scenePanel?.addMesh({
-                id: this.currentMeshId,
-                name: filename,
-                vertices: Math.round(vertices),
-                triangles: Math.round(triangles),
-                visible: true
-            });
-            
-            // Mark "load" stage as completed
-            this.pipelineState.loaded = true;
-            if (this.pipelineBanner) {
-                this.pipelineBanner.updateStageStatus('load', 'completed');
-            }
-            
-            // Update status bar
-            this.statusBar?.updateStats({ 
-                status: `✅ Loaded ${filename} - Ready for pipeline`,
-                vertices: Math.round(vertices),
-                triangles: Math.round(triangles)
-            });
-            
-            appLogger.info('[CompressionProject] Mesh loaded successfully', { 
-                meshId: this.currentMeshId,
-                vertices: Math.round(vertices),
-                triangles: Math.round(triangles)
-            });
-            
-        } catch (error) {
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            appLogger.error('[CompressionProject] Failed to load mesh', { error: errorMsg });
-            this.statusBar?.updateStats({ status: `❌ Error: ${errorMsg}` });
-        }
+        await this.openFiles([new File([content], filename)]);
     }
 
-    /**
-     * Simplify the current mesh (legacy toolbar button - delegates to pipeline)
-     */
-    private async compressMesh(): Promise<void> {
-        // Delegate to simplify stage
-        const params = this.stageParameters?.getStageParameters('simplify') || {};
-        await this.executeStage('simplify', params);
-    }
-
-    /**
-     * Reset the mesh to original (legacy toolbar button)
-     */
-    private async resetMesh(): Promise<void> {
-        if (!this.compressionHandle) {
-            appLogger.warn('No mesh to reset');
-            this.statusBar?.updateStats({ status: '⚠️ Load a mesh first' });
+    /** Takes an OBJ with its MTL and images, a compressed file, or both to compare them. */
+    private async openFiles(files: File[], example: string | null = null): Promise<void> {
+        const ending = (...extensions: string[]) => files.filter((f) => extensions.some((e) => f.name.toLowerCase().endsWith(e)));
+        const obj = ending('.obj')[0];
+        const compressed = ending('.plyc')[0];
+        if (!obj && !compressed) {
+            this.setStatus('❌ Select an OBJ file (with its MTL and images) or a PLYC file');
             return;
         }
+        await this.cancel();
+        const done = await this.exclusive('load', async () => {
+            this.clearModels();
+            this.banner?.setExample(example);
+            if (obj) {
+                const start = performance.now();
+                this.setStatus(`Loading ${obj.name}...`);
+                const images = ending('.png', '.jpg', '.jpeg', '.webp', '.bmp');
+                const loaded = await this.client!.load({
+                    obj,
+                    mtls: await Promise.all(ending('.mtl').map((f) => f.text())),
+                    images: images.map((f) => ({ name: f.name, blob: f }))
+                }, (stage, fraction) => this.setStatus(stage === 'read' ? `📂 Reading ${obj.name}... ${Math.round(fraction * 100)}%` : `🔍 Analysing ${obj.name}...`));
+                const { parts, textures, textureBytes, info, missing, size, preview } = loaded;
+                this.source = { name: obj.name, bytes: obj.size + textureBytes, info, missing, size, preview, loadMs: performance.now() - start };
+                textures.forEach((t) => this.original!.setTexture(t));
+                this.original!.setParts(parts);
+                this.addToScene(ORIGINAL_ID, `${preview ? 'Preview' : 'Original'}: ${obj.name}`, info.vertices, countTriangles(parts));
+                this.setStatus(missing.length
+                    ? `⚠️ Loaded ${obj.name} without ${missing.join(', ')}: select the images together with the OBJ`
+                    : info.vertices > BROWSER_VERTICES
+                        ? `⚠️ Loaded ${obj.name}, but compressing more than about 5 million vertices needs more memory than a browser gives`
+                        : `✅ Loaded ${obj.name}`);
+            }
+            if (compressed) await this.openCompressed(compressed.name, new Uint8Array(await compressed.arrayBuffer()));
+            this.applyViewMode();
+            this.frame();
+        });
+        if (!done) return;
+        if (compressed && this.file) await this.startStream();
+        else this.banner?.selectStage('preprocess');
+    }
 
+    /** Gives up the running operation, so that another model can be loaded at any time. */
+    private async cancel(): Promise<void> {
+        if (!this.busy) return;
+        this.stopRequested = true;
+        this.client!.terminate();
+        this.client = new CompressionClient();
+        await this.running;
+    }
+
+    /** A compressed file skips the stages that made it. */
+    private async startStream(): Promise<void> {
+        if (!this.source) {
+            this.banner?.updateStageStatus('preprocess', 'skipped');
+            this.banner?.updateStageStatus('compress', 'skipped');
+        }
+        this.banner?.selectStage('stream');
+        await this.executeStage('stream');
+    }
+
+    private async loadExample(id: string): Promise<void> {
+        const example = EXAMPLES.find((e) => e.id === id);
+        if (!example) return;
+        const request = ++this.request;
+        this.banner?.setExample(id);
+        this.setStatus(`Loading ${example.name}...`);
         try {
-            meshLogger.info('Resetting mesh');
-            this.statusBar?.updateStats({ status: '🔄 Resetting...' });
-            
-            const result = this.compressionHandle.reset();
-            
-            const verticesArray = new Float32Array(result.vertices);
-            const facesArray = new Uint32Array(result.faces);
-            
-            if (this.currentMeshId) {
-                this.viewer.update_mesh(
-                    this.currentMeshId,
-                    verticesArray,
-                    facesArray
-                );
+            if (example.url) {
+                await this.openUrl(await example.url(), id);
+                return;
             }
-            
-            this.displayStats(result.stats);
-            
-            this.statusBar?.updateStats({ 
-                status: '🔄 Mesh reset to original',
-                vertices: result.stats.vertices,
-                triangles: result.stats.faces
-            });
-            
-            meshLogger.info('Mesh reset successfully');
+            let files = await example.files();
+            if (example.packed) files = [await unpack(files[0])];
+            if (request !== this.request) return;
+            await this.openFiles(files, id);
+            if (request === this.request && this.source) this.setStatus(`✅ Loaded ${example.name}: ${example.traits}. Press Run All to compress and stream it`);
         } catch (error) {
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            meshLogger.error('Failed to reset mesh', { error: errorMsg });
-            this.statusBar?.updateStats({ status: `❌ ${errorMsg}` });
+            this.setStatus(`❌ ${messageOf(error)}`);
         }
     }
 
-    /**
-     * Display compression statistics
-     */
-    private displayStats(stats: any): void {
-        if (!this.detailsPanel) return;
+    /** Streams a compressed file from a web address: decoding starts with its first bytes. */
+    private async openUrl(url: string, example: string | null = null): Promise<void> {
+        const request = ++this.request;
+        await this.cancel();
+        if (request !== this.request) return;
+        const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'model.plyc');
+        const done = await this.exclusive('load', async () => {
+            this.clearModels();
+            this.banner?.setExample(example);
+            this.setStatus(`🌐 Connecting to ${new URL(url).host || name}...`);
+            await this.client!.openUrl(url);
+            this.file = { name, bytes: null, remote: true };
+            this.showDecoded(name);
+            this.show(await this.client!.advance(Infinity, 0, 0));
+            this.applyViewMode();
+        });
+        if (done) await this.startStream();
+    }
 
-        const compressionPercent = ((1 - stats.compression_ratio) * 100).toFixed(1);
-        
-        const statsHTML = `
-            <div class="compression-stats">
-                <div class="stats-section">
-                    <h5>Original</h5>
-                    <div class="stats-row">
-                        <span>Vertices:</span>
-                        <span>${stats.original_vertices.toLocaleString()}</span>
-                    </div>
-                    <div class="stats-row">
-                        <span>Faces:</span>
-                        <span>${stats.original_faces.toLocaleString()}</span>
-                    </div>
-                </div>
-                
-                <div class="stats-section">
-                    <h5>Current</h5>
-                    <div class="stats-row">
-                        <span>Vertices:</span>
-                        <span>${stats.vertices.toLocaleString()}</span>
-                    </div>
-                    <div class="stats-row">
-                        <span>Faces:</span>
-                        <span>${stats.faces.toLocaleString()}</span>
-                    </div>
-                    <div class="stats-row">
-                        <span>Edges:</span>
-                        <span>${stats.edges.toLocaleString()}</span>
-                    </div>
-                </div>
-                
-                <div class="stats-section">
-                    <h5>Compression</h5>
-                    <div class="stats-row">
-                        <span>Reduction:</span>
-                        <span>${compressionPercent}%</span>
-                    </div>
-                    <div class="stats-row">
-                        <span>Collapsed:</span>
-                        <span>${stats.collapsed_edges.toLocaleString()}</span>
-                    </div>
-                    <div class="stats-row">
-                        <span>Metric:</span>
-                        <span>${stats.metric_name}</span>
-                    </div>
-                </div>
-            </div>
-        `;
-        
-        // Inject directly into PropertiesPanel content (no subsection)
-        const content = this.detailsPanel.element.querySelector('.panel-content');
-        if (content) {
-            // Find or create stats container after stage parameters
-            let statsContainer = content.querySelector('.compression-stats-container') as HTMLElement;
-            if (!statsContainer) {
-                statsContainer = document.createElement('div');
-                statsContainer.className = 'compression-stats-container';
-                content.appendChild(statsContainer);
+    private async refreshLibrary(): Promise<void> {
+        try {
+            this.parameters?.setStoredFiles(await listFiles());
+        } catch (error) {
+            meshLogger.warn('Compressed files are not available', { error: messageOf(error) });
+        }
+    }
+
+    private async openStored(name: string): Promise<void> {
+        try {
+            this.request++;
+            await this.openFiles([await readFile(name)]);
+        } catch (error) {
+            this.setStatus(`❌ ${messageOf(error)}`);
+        }
+    }
+
+    private async openCompressed(name: string, bytes: Uint8Array): Promise<void> {
+        await this.client!.open(bytes);
+        this.file = { name, bytes, remote: false };
+        this.showDecoded(name);
+        // The header alone gives the coarsest shape and the size of the model.
+        this.show(await this.client!.seek(0));
+    }
+
+    private showDecoded(name: string): void {
+        this.decoded!.clear();
+        this.scenePanel?.removeMesh(DECODED_ID);
+        this.addToScene(DECODED_ID, `Decoded: ${name}`, 0, 0);
+        this.stream = null;
+        this.receiving = null;
+        this.player!.show();
+    }
+
+    private addToScene(id: string, name: string, vertices: number, triangles: number): void {
+        this.scenePanel?.addMesh({ id, name, vertices, triangles, visible: true });
+    }
+
+    private clearModels(): void {
+        this.original?.clear();
+        this.decoded?.clear();
+        this.scenePanel?.removeMesh(ORIGINAL_ID);
+        this.scenePanel?.removeMesh(DECODED_ID);
+        this.source = this.file = this.report = this.stream = null;
+        this.receiving = null;
+        this.error = [];
+        this.banner?.reset();
+        this.parameters?.showStage('load');
+        this.player?.hide();
+        this.renderStats();
+    }
+
+    // ========================
+    // Pipeline
+    // ========================
+
+    /** Runs a stage unless another is running. Resolves to its success. */
+    private exclusive(stageId: string, action: () => Promise<void>): Promise<boolean> {
+        if (this.busy) {
+            this.setStatus('⏳ Wait for the current operation to finish, or load another model');
+            return Promise.resolve(false);
+        }
+        this.busy = true;
+        const running = this.run(stageId, action);
+        this.running = running;
+        return running;
+    }
+
+    private async run(stageId: string, action: () => Promise<void>): Promise<boolean> {
+        try {
+            await this.stop();
+            this.banner?.updateStageStatus(stageId, 'active');
+            await action();
+            this.banner?.updateStageStatus(stageId, 'completed');
+            return true;
+        } catch (error) {
+            if (error instanceof Cancelled) {
+                this.banner?.updateStageStatus(stageId, 'pending');
+                return false;
             }
-            statsContainer.innerHTML = statsHTML;
+            if (error instanceof OutOfMemory) {
+                this.clearModels();
+                this.client!.terminate();
+                this.client = new CompressionClient();
+            }
+            meshLogger.error(`Stage failed: ${stageId}`, { error: messageOf(error) });
+            this.banner?.updateStageStatus(stageId, 'failed');
+            this.setStatus(`❌ ${messageOf(error)}`);
+            return false;
+        } finally {
+            this.busy = false;
+            this.renderStats();
         }
     }
 
-    /**
-     * Load mesh from content (called by file callback)
-     */
-    private async loadMesh(content: string, filename: string): Promise<void> {
-        await this.onMeshFileLoaded(content, filename);
+    private async executeStage(stageId: string): Promise<boolean> {
+        const stages: Record<string, () => Promise<void>> = {
+            load: async () => {
+                if (!this.source && !this.file) throw new Error('Choose an example, or open a file from the toolbar, first');
+            },
+            preprocess: async () => {
+                const { info } = this.requireSource();
+                this.partsOpen = true;
+                const kinds = ([['Closed', 'closed'], ['Bordered', 'with borders'], ['NonManifold', 'non-manifold'], ['Wire', 'without faces']] as const)
+                    .filter(([key]) => info.kinds[key]).map(([key, label]) => `${info.kinds[key]} ${label}`);
+                this.setStatus(`✅ ${info.components} part${info.components > 1 ? 's' : ''}: ${kinds.join(', ')}`);
+            },
+            compress: () => this.compress(),
+            stream: async () => {
+                if (!this.file) throw new Error('Compress a mesh or open a compressed file first');
+            },
+            export: () => this.export()
+        };
+        if (!this.source && this.file && (stageId === 'preprocess' || stageId === 'compress')) {
+            this.setStatus('ℹ️ This file is already compressed: load an OBJ file or another example to run this stage');
+            return false;
+        }
+        const done = await this.exclusive(stageId, stages[stageId]);
+        if (done && stageId === 'stream') {
+            if (this.stream?.level) await this.seek(0);
+            void this.play();
+        } else if (done) {
+            if (stageId === 'compress') this.banner?.updateStageStatus('preprocess', 'completed');
+            // Ready for the next one: the button names it.
+            const next: Record<string, string> = { load: 'preprocess', preprocess: 'compress', compress: 'stream' };
+            if (next[stageId]) this.banner?.selectStage(this.source ? next[stageId] : 'stream');
+        }
+        return done;
     }
 
-    /**
-     * Handle file load error
-     */
-    private handleLoadError(error: Error): void {
-        const message = error.message || 'Unknown error loading mesh';
-        appLogger.error('[CompressionProject] Failed to load mesh', error);
-        this.statusBar?.updateStats({ status: `❌ Error: ${message}` });
+    /** Up to streaming; downloading is left to an explicit export. */
+    private async executeAllStages(): Promise<void> {
+        for (const stageId of this.source ? ['load', 'preprocess', 'compress', 'stream'] : ['load', 'stream']) {
+            this.banner?.selectStage(stageId);
+            if (!(await this.executeStage(stageId))) return;
+        }
     }
+
+    private requireSource(): Source {
+        if (!this.source) throw new Error('Load an OBJ file first');
+        return this.source;
+    }
+
+    private async compress(): Promise<void> {
+        const source = this.requireSource();
+        const start = performance.now();
+        const labels: Record<string, string> = {
+            read: 'Reading the mesh again', analyse: 'Analysing', preprocess: 'Preparing', simplify: 'Simplifying and coding', texture: 'Coding textures', encode: 'Coding the mesh', multiplex: 'Interleaving mesh and texture'
+        };
+        this.setStatus('🗜️ Compressing...');
+        const { bytes, ...report } = await this.client!.compress(this.parameters!.compressOptions, (stage, fraction) => {
+            this.banner?.setProgress(fraction);
+            this.setStatus(`🗜️ ${labels[stage] ?? stage}... ${Math.round(fraction * 100)}%`);
+        });
+        const ms = performance.now() - start;
+        const name = source.name.replace(/\.obj$/i, '') + '.plyc';
+        // A full or blocked storage must not lose the result.
+        await saveFile(name, bytes).then(() => this.refreshLibrary())
+            .catch((error) => meshLogger.warn('The compressed file was not stored', { error: messageOf(error) }));
+        this.setStatus('📡 Decoding the result...');
+        await this.openCompressed(name, bytes);
+        this.report = { ...report, ms };
+        this.show(await this.client!.seek(Infinity));
+        this.applyViewMode();
+        this.scheduleError();
+        const ratio = source.bytes / report.totalBytes;
+        this.setStatus(`✅ ${formatBytes(source.bytes)} → ${formatBytes(report.totalBytes)} (${ratio.toFixed(1)}× smaller) in ${formatDuration(ms)}`);
+    }
+
+    private async export(): Promise<void> {
+        if (!this.file) throw new Error('Compress a mesh or open a compressed file first');
+        const { name } = this.file;
+        if (this.parameters!.exportFormat === 'plyc') {
+            const bytes = this.file.bytes ?? await this.client!.bytes();
+            await download(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), name);
+            this.setStatus(`💾 ${name} (${formatBytes(bytes.length)})`);
+        } else {
+            const objName = name.replace(/\.plyc$/i, '') + `-level-${this.stream?.level ?? 0}.obj`;
+            await download(new Blob([await this.client!.exportObj()], { type: 'text/plain' }), objName);
+            this.setStatus(`💾 ${objName}`);
+        }
+    }
+
+    // ========================
+    // Streaming
+    // ========================
+
+    /** Streams from the current level, or from the start if the model is complete. */
+    private async play(): Promise<void> {
+        const file = this.file;
+        if (!file || this.busy) return;
+        if (this.stream?.finished) await this.seek(0);
+        else await this.seeking;
+        // Another operation may have started meanwhile.
+        if (this.playing || this.busy || this.file !== file) return;
+        if (!this.stream?.level) this.receiving = 0;
+        this.stopRequested = false;
+        this.player!.setPlaying(true);
+        this.playing = this.playLoop().catch((error) => this.fail(error)).finally(() => {
+            this.playing = null;
+            this.player!.setPlaying(false);
+            this.settled();
+        });
+    }
+
+    private async playLoop(): Promise<void> {
+        const file = this.file!;
+        this.setStatus(`📡 Streaming ${file.name}`);
+        let last = performance.now();
+        // Decoding time between two displays: longer when displaying is slow.
+        let slice = 100;
+        let allowed = this.stream?.received ?? 0;
+        while (!this.stopRequested) {
+            const now = performance.now();
+            const rate = this.player!.bytesPerSecond(this.stream?.total ?? 0, file.remote);
+            // A slow network does not build up a credit for later.
+            allowed = rate === Infinity ? Infinity
+                : Math.min(allowed, (this.stream?.received ?? 0) + rate) + (rate * (now - last)) / 1000;
+            if (this.receiving !== null) this.receiving += (now - last) / 1000;
+            last = now;
+            // Decodes all that has arrived, stopping regularly to show it.
+            const decoded = this.stream?.decodeMs ?? 0;
+            const state = await this.client!.advance(allowed, Infinity, slice);
+            if (this.file !== file) return;
+            if (state.finished && this.receiving !== null) this.receiving += (performance.now() - now) / 1000;
+            this.show(state);
+            slice = Math.max(100, Math.min(4000, 1.5 * (performance.now() - now - (state.decodeMs - decoded))));
+            if (state.finished) {
+                const time = this.receiving === null ? '' : ` in ${formatDuration(this.receiving * 1000)}`;
+                this.setStatus(`✅ Received and displayed${time}, of which ${formatDuration(state.decodeMs)} to decode`);
+                return;
+            }
+            this.checkArrival(state);
+            await wait(Math.max(0, FRAME_MS - (performance.now() - now)));
+        }
+    }
+
+    /** Fails if the next data will never come. */
+    private checkArrival(state: StreamState): void {
+        if (state.networkError && state.waiting) throw new Error(state.networkError);
+        if (state.waiting && state.complete && state.received >= state.total) throw new Error('The compressed file is incomplete');
+    }
+
+    private fail(error: unknown): void {
+        if (!(error instanceof Cancelled)) this.setStatus(`❌ ${messageOf(error)}`);
+    }
+
+    private async stop(): Promise<void> {
+        this.stopRequested = true;
+        await this.playing;
+        await this.seeking;
+    }
+
+    /** Shows the model after a number of packets. Calls made while one is running are merged into the last one. */
+    private async seek(packets: number): Promise<void> {
+        if (!this.file || this.busy) return;
+        const header = this.stream?.header;
+        const last = header ? header.meshPackets + header.texturePackets : Infinity;
+        this.seekTarget = Math.max(0, Math.min(last, packets));
+        this.seeking ??= (async () => {
+            this.stopRequested = true;
+            await this.playing;
+            while (this.seekTarget !== null) {
+                const target = this.seekTarget;
+                const state = await this.client!.seek(target);
+                if (!this.file) break;
+                this.show(state);
+                if (this.seekTarget !== target) continue;
+                if (state.waiting && !(state.complete && state.received >= state.total)) {
+                    // The rest is still on its way.
+                    this.checkArrival(state);
+                    await wait(FRAME_MS);
+                } else {
+                    this.seekTarget = null;
+                }
+            }
+        })().catch((error) => this.fail(error)).finally(() => {
+            this.seeking = null;
+            this.seekTarget = null;
+            this.settled();
+        });
+        await this.seeking;
+    }
+
+    /** One step of the player: some edges, or a whole level. */
+    private async step(direction: 1 | -1): Promise<void> {
+        if (!this.stream || this.busy) return;
+        const step = this.player!.step;
+        this.receiving = null;
+        if (step === 'level' || step === 'wave') {
+            const from = this.seekTarget ?? this.stream.level;
+            const partial = this.seekTarget === null && this.stream.wave !== null;
+            // From the middle of a wave, going back returns to its start.
+            await this.seek(step === 'level' ? this.player!.neighbour(from, partial, direction) : partial && direction < 0 ? from : from + direction);
+            return;
+        }
+        await this.stop();
+        if (this.stepping) return;
+        this.stepping = true;
+        try {
+            this.show(await (direction > 0 ? this.client!.expand(step) : this.client!.contract(step)));
+        } catch (error) {
+            this.fail(error);
+        } finally {
+            this.stepping = false;
+            this.settled();
+        }
+    }
+
+    /** Next coarser level that removes at least 10% of the vertices. */
+    private async simplify(): Promise<void> {
+        if (!this.file) {
+            if (!this.source) {
+                this.setStatus('⚠️ Load a mesh first');
+                return;
+            }
+            if (!(await this.executeStage('compress'))) return;
+        }
+        await this.stop();
+        const before = this.stream!.vertices;
+        const level = await this.client!.levelWithAtMost(Math.floor(before * 0.9));
+        await this.seek(level);
+        this.setStatus(`⚡ ${before.toLocaleString()} → ${this.stream!.vertices.toLocaleString()} vertices`);
+    }
+
+    /** Displays what a decoding step changed. */
+    private show(state: StreamState): void {
+        const previous = this.stream;
+        this.stream = { ...state, parts: null, textures: [] };
+        state.textures.forEach((t) => this.decoded!.setTexture(t));
+        if (state.parts) this.decoded!.setParts(state.parts);
+        this.player!.update(state, this.receiving);
+        // A file from the network tells its size with its first bytes.
+        if (this.file?.remote && state.header && !previous?.header) this.frame();
+        this.statusBar?.updateStats({ vertices: state.vertices, triangles: state.faces });
+        if (previous?.level !== state.level || previous.vertices !== state.vertices) this.error = [];
+        if (performance.now() - this.statsTime > 250) this.renderStats();
+    }
+
+    /** Once the display stops changing. */
+    private settled(): void {
+        if (this.stream) this.scenePanel?.updateMeshCounts(DECODED_ID, this.stream.vertices, this.stream.faces);
+        this.renderStats();
+        this.scheduleError();
+    }
+
+    private scheduleError(): void {
+        window.clearTimeout(this.errorTimer);
+        if (!this.source || !this.stream) return;
+        this.errorTimer = window.setTimeout(async () => {
+            if (this.playing || this.seeking || this.busy || !this.source || !this.stream) return;
+            const { level, vertices } = this.stream;
+            const error = await this.client!.error().catch(() => []);
+            if (this.stream?.level === level && this.stream.vertices === vertices) {
+                this.error = error;
+                this.renderStats();
+            }
+        }, 250);
+    }
+
+    // ========================
+    // Display
+    // ========================
+
+    private setViewMode(mode: ViewMode): void {
+        this.viewMode = mode;
+        this.applyViewMode();
+        this.frame();
+        if (mode !== 'result' && !this.source) {
+            this.setStatus('⚠️ To compare, select the original OBJ together with the PLYC file');
+        }
+    }
+
+    private get showsOriginal(): boolean {
+        return !!this.source && (this.viewMode !== 'result' || !this.file);
+    }
+
+    private get showsDecoded(): boolean {
+        return !!this.file && (this.viewMode !== 'original' || !this.source);
+    }
+
+    private applyViewMode(): void {
+        const both = this.showsOriginal && this.showsDecoded;
+        const shift = both ? this.compareShift : 0;
+        this.original!.setOffset(-shift);
+        this.decoded!.setOffset(shift);
+        this.original!.setVisible(this.showsOriginal);
+        this.decoded!.setVisible(this.showsDecoded);
+        this.scenePanel?.setMeshVisibility(ORIGINAL_ID, this.showsOriginal);
+        this.scenePanel?.setMeshVisibility(DECODED_ID, this.showsDecoded);
+    }
+
+    private get modelSize(): [number, number, number] {
+        return this.source?.size ?? this.stream?.size ?? [1, 1, 1];
+    }
+
+    /** Frames the full model, even if only its first bytes are there. */
+    private frame(): void {
+        const [x, y, z] = this.modelSize.map((v) => v / 2);
+        const w = this.showsOriginal && this.showsDecoded ? x * 2.1 + 0.05 : x;
+        if (this.source || this.file) this.viewer.center_on_box(-w, -y, -z, w, y, z);
+    }
+
+    private framePart(index: number): void {
+        const part = this.source?.info.parts[index];
+        if (!part) return;
+        const [a, b] = [part.from, part.to];
+        const shift = this.showsOriginal && this.showsDecoded ? -this.compareShift : 0;
+        this.viewer.center_on_box(a[0] + shift, a[1], a[2], b[0] + shift, b[1], b[2]);
+    }
+
+    private get compareShift(): number {
+        return this.modelSize[0] * 0.55 + 0.05;
+    }
+
+    private setStatus(status: string): void {
+        this.statusBar?.updateStats({ status });
+    }
+
+    private renderStats(): void {
+        this.statsTime = performance.now();
+        const sections: string[] = [];
+        const add = (title: string, rows: [string, string][]) => sections.push(`
+            <div class="stats-section"><h5>${title}</h5>
+                ${rows.map(([k, v]) => `<div class="stats-row"><span>${k}</span><span>${escapeHtml(v)}</span></div>`).join('')}
+            </div>`);
+        const n = (v: number) => v.toLocaleString();
+        if (this.source) {
+            const { info, bytes, missing } = this.source;
+            add('Original', [
+                ['Vertices', n(info.vertices)],
+                ...(this.source.preview ? [['Display', 'Lighter preview'] as [string, string]] : []),
+                ['Faces', n(info.faces)],
+                ['Triangles / quads / other', `${n(info.triangles)} / ${n(info.quads)} / ${n(info.polygons)}`],
+                ['Parts', n(info.components)],
+                ['Non-manifold edges', n(info.complexEdges)],
+                ['Border edges', n(info.borderEdges)],
+                ['Merged vertices', n(info.mergedVertices)],
+                ...(missing.length ? [['Missing textures', missing.join(', ')] as [string, string]] : []),
+                ['Size with textures', formatBytes(bytes)]
+            ]);
+        }
+        if (this.file) {
+            const rows: [string, string][] = [['Size', formatBytes(this.stream?.total ?? 0)]];
+            if (this.report) {
+                rows.push(['Mesh', formatBytes(this.report.meshBytes + this.report.headerBytes)]);
+                rows.push(['Textures', formatBytes(this.report.textureBytes)]);
+                rows.push(['Mesh bits per vertex', ((8 * (this.report.meshBytes + this.report.headerBytes)) / Math.max(1, this.report.vertices)).toFixed(1)]);
+                const names = ['– vertices to split', '– positions', '– edges and faces', '– texture coordinates'];
+                this.report.parts.forEach((bits, i) => { if (bits > 0) rows.push([names[i], (bits / Math.max(1, this.report!.vertices)).toFixed(1)]); });
+            }
+            if (this.source) rows.push(['Ratio', `${(this.source.bytes / Math.max(1, this.stream?.total ?? 0)).toFixed(1)}×`]);
+            add('Compressed', rows);
+        }
+        const timing: [string, string][] = [];
+        if (this.source) timing.push(['Loading and analysis', formatDuration(this.source.loadMs)]);
+        if (this.report) {
+            const { ms, phases, vertices } = this.report;
+            const names: Record<string, string> = { preprocess: '– preparation', simplify: '– simplification', encode: '– coding the mesh', texture: '– coding textures', multiplex: '– interleaving' };
+            timing.push(['Compression', formatDuration(ms)]);
+            Object.entries(names).forEach(([key, name]) => { if (phases[key] >= 1) timing.push([name, formatDuration(phases[key])]); });
+            timing.push(['Compression speed', `${n(Math.round(vertices / (ms / 1000)))} vertices/s`]);
+        }
+        if (this.stream?.finished) timing.push(['Decompression', formatDuration(this.stream.decodeMs)]);
+        if (timing.length) add('Time', timing);
+        if (this.stream?.header) {
+            const s = this.stream;
+            add('Displayed level', [
+                ['Vertices', n(s.vertices)],
+                ['Faces', n(s.faces)],
+                ['Data used', `${formatBytes(s.consumed)} (${((100 * s.consumed) / s.total).toFixed(1)}%)`],
+                ...(this.error.length ? [
+                    ['Mean error', `${(100 * this.error[0]).toFixed(3)}% of diagonal`],
+                    ['Largest error', `${(100 * this.error[1]).toFixed(3)}% of diagonal`]
+                ] as [string, string][] : [])
+            ]);
+        }
+        if (this.source && this.source.info.parts.length > 0) sections.push(this.partsSection());
+        this.statsElement.innerHTML = sections.length ? `<div class="compression-stats">${sections.join('')}</div>` : '';
+    }
+
+    /** Connected components, as sub-meshes. A click frames one of them. */
+    private partsSection(): string {
+        const { parts, components } = this.source!.info;
+        const labels = { closed: 'Closed', bordered: 'With borders', nonManifold: 'Non-manifold', wire: 'No faces' };
+        const rows = parts.map((p, i) => {
+            const details = [
+                `${p.vertices.toLocaleString()} vertices`,
+                ...(p.holes ? [`${p.holes} hole${p.holes > 1 ? 's' : ''}`] : []),
+                ...(p.genus ? [`genus ${p.genus}`] : []),
+                ...(p.complexEdges ? [`${p.complexEdges} complex edges`] : []),
+                ...(p.complexVertices ? [`${p.complexVertices} complex vertices`] : []),
+                ...(p.flippedEdges ? ['mixed orientation'] : [])
+            ];
+            return `<li><button data-part="${i}" title="Look at this part">
+                <span>#${i + 1} ${labels[p.kind]}</span><span>${details.join(' · ')}</span></button></li>`;
+        }).join('');
+        const more = components > parts.length ? `<p>${(components - parts.length).toLocaleString()} smaller parts not listed</p>` : '';
+        return `<details class="stats-section stats-parts" ${this.partsOpen ? 'open' : ''}>
+            <summary>Sub-meshes (${components.toLocaleString()})</summary><ul>${rows}</ul>${more}</details>`;
+    }
+
+    // ========================
+    // Batch test
+    // ========================
+
+    /** Compresses and decodes every test mesh in a separate worker, and checks the result. */
+    private async runBatchTest(): Promise<void> {
+        const client = new CompressionClient();
+        const results: BatchTestResult[] = [];
+        try {
+            for (const [path, read] of Object.entries(TEST_ASSETS)) {
+                const meshName = path.split('/').slice(-2).join('/');
+                this.setStatus(`🧪 ${meshName}`);
+                let failedStage = 'load';
+                try {
+                    const { info } = await client.load({ obj: new Blob([await read()]), mtls: [], images: [] });
+                    failedStage = 'compress';
+                    const report = await client.compress(this.parameters!.compressOptions);
+                    failedStage = 'stream';
+                    await client.open(report.bytes);
+                    const state = await client.seek(Infinity);
+                    const [, max = 0] = await client.error();
+                    if (!state.finished || state.vertices !== report.vertices || state.faces !== report.faces) {
+                        throw new Error('The decoded mesh differs from the coded one');
+                    }
+                    if (max > 0.01) throw new Error(`Geometric error too large: ${(max * 100).toFixed(2)}%`);
+                    results.push({
+                        meshName, success: true,
+                        summary: `${info.vertices} vertices, ${info.faces} faces → ${report.totalBytes} bytes, ${report.waves} waves`
+                    });
+                } catch (error) {
+                    results.push({ meshName, success: false, failedStage, error: messageOf(error) });
+                }
+                this.banner?.displayBatchResults(results);
+            }
+        } finally {
+            client.terminate();
+        }
+        this.setStatus(`🧪 Batch test: ${results.filter((r) => r.success).length}/${results.length} passed`);
+    }
+}
+
+function countTriangles(parts: { indices: Uint32Array }[]): number {
+    return parts.reduce((n, p) => n + p.indices.length / 3, 0);
+}
+
+/** Decodes a compressed example into the OBJ file that it stands for. */
+async function unpack(file: File): Promise<File> {
+    const client = new CompressionClient();
+    try {
+        await client.open(new Uint8Array(await file.arrayBuffer()));
+        await client.seek(Infinity);
+        return new File([await client.exportObj()], file.name.replace(/\.plyc$/i, '.obj'));
+    } finally {
+        client.terminate();
+    }
+}
+
+async function download(blob: Blob, name: string): Promise<void> {
+    // Inside a Claude artifact, plain downloads are blocked and go through the host.
+    const host = (window as any).claude;
+    if (host?.use) {
+        const downloads = await host.use('downloads');
+        if (!downloads) throw new Error('Downloads are not available here');
+        await downloads.save({ filename: name, data: blob });
+        return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

@@ -4,10 +4,9 @@
 //! WebGPU initialization is delegated to `webgpu_context`.
 
 use wgpu;
-use wgpu::util::DeviceExt;
 use crate::constants;
 use crate::webgpu_context::WebGpuContext;
-use crate::mesh_gpu::MeshGPU;
+use crate::mesh_gpu::{create_buffer, MeshGPU};
 use crate::camera::Camera;
 use crate::light::DirectionalLight;
 use std::collections::HashMap;
@@ -53,6 +52,136 @@ struct MeshEntry {
     transform: Mat4,                    // Model transformation matrix
     model_buffer: wgpu::Buffer,         // GPU buffer for model matrix
     model_bind_group: wgpu::BindGroup,  // Bind group for model uniform
+    texture: Option<MeshTexture>,   // Drawn with the textured pipeline when set
+}
+
+/// Texture of a mesh, freed as soon as it is replaced
+struct MeshTexture {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl Drop for MeshTexture {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
+impl MeshEntry {
+    /// Bounding box after the model transformation
+    fn world_bounding_box(&self) -> Option<(Vec3, Vec3)> {
+        let (lo, hi) = self.cpu_mesh.bounding_box()?;
+        let corners = (0..8).map(|i| {
+            let pick = |bit: usize, a: f32, b: f32| if i >> bit & 1 == 0 { a } else { b };
+            self.transform.transform_point3(Vec3::new(pick(0, lo.x, hi.x), pick(1, lo.y, hi.y), pick(2, lo.z, hi.z)))
+        });
+        Some(corners.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(p), b.max(p))))
+    }
+}
+
+/// Pipeline and layouts for meshes drawn with a texture
+struct TexturedResources {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+impl TexturedResources {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        view_layout: &wgpu::BindGroupLayout,
+        model_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Texture Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Mesh Texture Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let pipeline = crate::pipeline::create_textured_pipeline(device, format, view_layout, model_layout, &layout);
+        Self { pipeline, layout, sampler }
+    }
+
+    /// Uploads an image with its mipmaps
+    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, srgb: bool, width: u32, height: u32, rgba: &[u8]) -> MeshTexture {
+        assert_eq!(rgba.len(), (width * height * 4) as usize, "texture size mismatch");
+        let levels = 32 - width.max(height).leading_zeros();
+        let size = |level: u32| wgpu::Extent3d {
+            width: (width >> level).max(1),
+            height: (height >> level).max(1),
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Mesh Texture"),
+            size: size(0),
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut current = std::borrow::Cow::Borrowed(rgba);
+        for level in 0..levels {
+            let s = size(level);
+            if level > 0 {
+                let from = size(level - 1);
+                let (fw, fh) = (from.width as usize, from.height as usize);
+                let mut next = Vec::with_capacity((s.width * s.height * 4) as usize);
+                for y in 0..s.height as usize {
+                    for x in 0..s.width as usize {
+                        let (x0, y0) = (x * 2, y * 2);
+                        let (x1, y1) = ((x0 + 1).min(fw - 1), (y0 + 1).min(fh - 1));
+                        for c in 0..4 {
+                            let sum: u32 = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].iter().map(|&(x, y)| current[(y * fw + x) * 4 + c] as u32).sum();
+                            next.push(((sum + 2) / 4) as u8);
+                        }
+                    }
+                }
+                current = next.into();
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &current,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(s.width * 4), rows_per_image: None },
+                s,
+            );
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Mesh Texture Bind Group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        MeshTexture { texture, bind_group }
+    }
 }
 
 /// High-level renderer - wraps WebGpuContext and executes render operations
@@ -65,6 +194,7 @@ pub struct Renderer {
     light_uniform_buffer: wgpu::Buffer,
     view_bind_group: wgpu::BindGroup,
     model_bind_group_layout: wgpu::BindGroupLayout,  // Layout for per-mesh transforms
+    textured: TexturedResources,
     meshes: HashMap<String, MeshEntry>,
     camera: Camera,
     light: DirectionalLight,
@@ -100,6 +230,13 @@ impl Renderer {
         // Create bind group layout for per-mesh model matrices (group 1)
         let model_bind_group_layout = Self::create_model_bind_group_layout(&context.device);
         
+        let textured = TexturedResources::new(
+            &context.device,
+            context.config.format,
+            &bind_group_layout,
+            &model_bind_group_layout,
+        );
+        
         // Create empty mesh collection
         let meshes = HashMap::new();
         
@@ -109,6 +246,7 @@ impl Renderer {
             light_uniform_buffer,
             view_bind_group,
             model_bind_group_layout,
+            textured,
             meshes,
             camera,
             light,
@@ -144,6 +282,13 @@ impl Renderer {
         // Create bind group layout for per-mesh model matrices (group 1)
         let model_bind_group_layout = Self::create_model_bind_group_layout(&context.device);
         
+        let textured = TexturedResources::new(
+            &context.device,
+            context.config.format,
+            &bind_group_layout,
+            &model_bind_group_layout,
+        );
+        
         // Create empty mesh collection
         let meshes = HashMap::new();
         
@@ -153,6 +298,7 @@ impl Renderer {
             light_uniform_buffer,
             view_bind_group,
             model_bind_group_layout,
+            textured,
             meshes,
             camera,
             light,
@@ -317,7 +463,7 @@ impl Renderer {
     /// If a mesh with the same ID already exists, it will be replaced.
     /// Call this after parsing an OBJ file to display the loaded mesh.
     pub fn add_mesh(&mut self, id: String, mesh: polylab_core::Mesh) {
-        let gpu_mesh = MeshGPU::from_mesh(&self.context.device, &mesh);
+        let gpu_mesh = MeshGPU::from_mesh(&self.context.device, &self.context.queue, &mesh);
         
         // Create identity transform for new mesh (no translation/rotation/scale)
         let transform = Mat4::IDENTITY;
@@ -337,7 +483,51 @@ impl Renderer {
             transform,
             model_buffer,
             model_bind_group,
+            texture: None,
         });
+    }
+
+    /// Add or update a mesh drawn with a texture, on both sides of its faces.
+    ///
+    /// Updating keeps the transform, visibility and texture. A new mesh is plain white
+    /// until `set_mesh_texture` is called.
+    pub fn set_textured_mesh(&mut self, id: &str, mesh: polylab_core::Mesh) {
+        match self.meshes.get_mut(id).filter(|e| e.texture.is_some()) {
+            Some(entry) => {
+                entry.gpu_mesh = MeshGPU::from_mesh(&self.context.device, &self.context.queue, &mesh);
+                entry.cpu_mesh = mesh;
+            }
+            None => {
+                self.add_mesh(id.to_string(), mesh);
+                self.set_mesh_texture(id, 1, 1, &[255; 4]);
+            }
+        }
+    }
+
+    /// Replace the texture of a mesh. `rgba` holds `width * height` pixels.
+    pub fn set_mesh_texture(&mut self, id: &str, width: u32, height: u32, rgba: &[u8]) {
+        let texture = self.textured.upload(&self.context.device, &self.context.queue, self.context.config.format.is_srgb(), width, height, rgba);
+        if let Some(entry) = self.meshes.get_mut(id) {
+            entry.texture = Some(texture);
+        }
+    }
+
+    /// Draw the visible meshes: plain ones with `pipeline`, textured ones with their own.
+    fn draw_solid(&self, render_pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
+        render_pass.set_bind_group(0, &self.view_bind_group, &[]);
+        for textured in [false, true] {
+            render_pass.set_pipeline(if textured { &self.textured.pipeline } else { pipeline });
+            for entry in self.meshes.values().filter(|e| e.visible && e.texture.is_some() == textured && e.gpu_mesh.index_count > 0) {
+                // Bind per-mesh model matrix (group 1)
+                render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
+                if let Some(texture) = &entry.texture {
+                    render_pass.set_bind_group(2, &texture.bind_group, &[]);
+                }
+                render_pass.set_vertex_buffer(0, entry.gpu_mesh.vertex_buffer.slice(..));
+                render_pass.set_index_buffer(entry.gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass.draw_indexed(0..entry.gpu_mesh.index_count, 0, 0..1);
+            }
+        }
     }
 
     /// Set the visibility of a mesh
@@ -383,7 +573,7 @@ impl Renderer {
         self.meshes.values()
             .filter(|entry| entry.visible)
             .fold((0, 0), |(v, t), entry| {
-                let vc = (entry.gpu_mesh.vertex_buffer.size() / 12) as u32;
+                let vc = entry.cpu_mesh.vertices.len() as u32;
                 let tc = entry.gpu_mesh.index_count / 3;
                 (v + vc, t + tc)
             })
@@ -403,7 +593,7 @@ impl Renderer {
         };
 
         if let Some(entry) = entry {
-            let vertices = (entry.gpu_mesh.vertex_buffer.size() / 12) as u32;
+            let vertices = entry.cpu_mesh.vertices.len() as u32;
             let triangles = entry.gpu_mesh.index_count / 3;
             let (size_x, size_y, size_z) = entry.cpu_mesh.dimensions().unwrap_or((0.0, 0.0, 0.0));
             (vertices, triangles, size_x, size_y, size_z)
@@ -480,18 +670,7 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            render_pass.set_pipeline(pipeline);
-            render_pass.set_bind_group(0, &self.view_bind_group, &[]);
-            
-            // Draw all visible meshes
-            for entry in self.meshes.values().filter(|e| e.visible) {
-                // Bind per-mesh model matrix (group 1)
-                render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
-                
-                render_pass.set_vertex_buffer(0, entry.gpu_mesh.vertex_buffer.slice(..));
-                render_pass.set_index_buffer(entry.gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..entry.gpu_mesh.index_count, 0, 0..1);
-            }
+            self.draw_solid(&mut render_pass, pipeline);
         }
 
         // Submit commands to GPU
@@ -594,17 +773,7 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            render_pass.set_pipeline(solid_pipeline);
-            render_pass.set_bind_group(0, &self.view_bind_group, &[]);
-            
-            for entry in self.meshes.values().filter(|e| e.visible) {
-                // Bind per-mesh model matrix (group 1)
-                render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
-                
-                render_pass.set_vertex_buffer(0, entry.gpu_mesh.vertex_buffer.slice(..));
-                render_pass.set_index_buffer(entry.gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..entry.gpu_mesh.index_count, 0, 0..1);
-            }
+            self.draw_solid(&mut render_pass, solid_pipeline);
         }
 
         // Pass 2: Wireframe rendering
@@ -641,18 +810,15 @@ impl Renderer {
                 // Bind per-mesh model matrix (group 1)
                 render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
                 
-                // Extract edges from faces - each triangle has 3 edges
-                let edges = self.extract_edges(&entry.cpu_mesh);
-                if !edges.is_empty() {
-                    // Create temporary edge buffer
-                    let edge_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Wireframe Edge Buffer"),
-                        contents: bytemuck::cast_slice(&edges),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                    
-                    render_pass.set_vertex_buffer(0, edge_buffer.slice(..));
-                    render_pass.draw(0..(edges.len() as u32), 0..1);
+                // Each triangle has 3 edges
+                let count = entry.cpu_mesh.faces.len() as u32 * 6;
+                if count > 0 {
+                    let edges = entry.gpu_mesh.edges.get_or_init(|| create_buffer(
+                        &self.context.device, &self.context.queue, "Wireframe Edge Buffer",
+                        bytemuck::cast_slice(&Self::extract_edges(&entry.cpu_mesh)), wgpu::BufferUsages::VERTEX,
+                    ));
+                    render_pass.set_vertex_buffer(0, edges.slice(..));
+                    render_pass.draw(0..count, 0..1);
                 }
             }
         }
@@ -691,20 +857,17 @@ impl Renderer {
                 // Bind per-mesh model matrix (group 1)
                 render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
                 
-                // Extract positions only
-                let positions: Vec<[f32; 3]> = entry.cpu_mesh.vertices.iter()
-                    .map(|v| [v.position.x, v.position.y, v.position.z])
-                    .collect();
-                
-                if !positions.is_empty() {
-                    let vertex_buffer = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Vertices Point Buffer"),
-                        contents: bytemuck::cast_slice(&positions),
-                        usage: wgpu::BufferUsages::VERTEX,
+                let count = entry.cpu_mesh.vertices.len() as u32;
+                if count > 0 {
+                    let points = entry.gpu_mesh.points.get_or_init(|| {
+                        let positions: Vec<[f32; 3]> = entry.cpu_mesh.vertices.iter().map(|v| v.position.to_array()).collect();
+                        create_buffer(
+                            &self.context.device, &self.context.queue, "Vertices Point Buffer",
+                            bytemuck::cast_slice(&positions), wgpu::BufferUsages::VERTEX,
+                        )
                     });
-                    
-                    render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                    render_pass.draw(0..(positions.len() as u32), 0..1);
+                    render_pass.set_vertex_buffer(0, points.slice(..));
+                    render_pass.draw(0..count, 0..1);
                 }
             }
         }
@@ -717,7 +880,7 @@ impl Renderer {
     }
 
     /// Extract edges from mesh faces for wireframe rendering
-    fn extract_edges(&self, mesh: &polylab_core::Mesh) -> Vec<[f32; 3]> {
+    fn extract_edges(mesh: &polylab_core::Mesh) -> Vec<[f32; 3]> {
         let mut edges = Vec::new();
         
         for face in &mesh.faces {
@@ -861,7 +1024,7 @@ impl Renderer {
                 continue;
             }
             
-            if let Some((mesh_min, mesh_max)) = entry.cpu_mesh.bounding_box() {
+            if let Some((mesh_min, mesh_max)) = entry.world_bounding_box() {
                 match (global_min, global_max) {
                     (None, None) => {
                         global_min = Some(mesh_min);
@@ -882,6 +1045,12 @@ impl Renderer {
             _ => return false,
         };
         
+        self.camera_center_on_box(min, max);
+        true
+    }
+
+    /// Position the camera to view a whole box
+    pub fn camera_center_on_box(&mut self, min: Vec3, max: Vec3) {
         // Calculate center and size of bounding box
         let center = (min + max) * 0.5;
         let size = max - min;
@@ -899,8 +1068,6 @@ impl Renderer {
         self.camera.set_orbit_target(center);
         self.camera.set_yaw(0.0);
         self.camera.set_pitch(0.0);
-        
-        true
     }
     
     /// Get scene bounding box (min, max, size) for all visible meshes
@@ -916,7 +1083,7 @@ impl Renderer {
                 continue;
             }
             
-            if let Some((mesh_min, mesh_max)) = entry.cpu_mesh.bounding_box() {
+            if let Some((mesh_min, mesh_max)) = entry.world_bounding_box() {
                 match (global_min, global_max) {
                     (None, None) => {
                         global_min = Some(mesh_min);
@@ -1105,18 +1272,7 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            render_pass.set_pipeline(pipeline);
-            render_pass.set_bind_group(0, &self.view_bind_group, &[]);
-            
-            // Draw all visible meshes
-            for entry in self.meshes.values().filter(|e| e.visible) {
-                // Bind per-mesh model matrix (group 1)
-                render_pass.set_bind_group(1, &entry.model_bind_group, &[]);
-                
-                render_pass.set_vertex_buffer(0, entry.gpu_mesh.vertex_buffer.slice(..));
-                render_pass.set_index_buffer(entry.gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..entry.gpu_mesh.index_count, 0, 0..1);
-            }
+            self.draw_solid(&mut render_pass, pipeline);
         }
 
         // Submit commands to GPU

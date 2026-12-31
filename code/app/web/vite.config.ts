@@ -7,10 +7,24 @@ export default defineConfig({
         wasm(),
         topLevelAwait()
     ],
+    build: {
+        // Small files stay files: some hosts block reading `data:` addresses
+        assetsInlineLimit: 0,
+        rollupOptions: {
+            output: {
+                // No spaces in the addresses of assets: some hosts refuse them
+                assetFileNames: 'assets/[hash]-[name][extname]',
+                sanitizeFileName: (name) => name.replace(/[^\w.-]+/g, '-'),
+            }
+        }
+    },
+    worker: {
+        format: 'es'
+    },
     server: {
         fs: {
-            // Allow serving files from the project root (for WASM modules)
-            allow: ['../..']
+            // Allow serving files from the repository root (WASM modules, test assets)
+            allow: ['../../..']
         }
     }
 });

@@ -1,5 +1,7 @@
 # Compression Progressive - Plan d'Implémentation
 
+> **Document historique.** Ce plan décrit le premier prototype. L'état actuel est dans [STATUS.md](STATUS.md) et le format dans [FORMAT.md](FORMAT.md).
+
 ## 📋 Vue d'ensemble
 
 Ce document consolide le plan d'architecture et d'implémentation pour le mode Compression progressive de maillages 3D dans PolyLab.

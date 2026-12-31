@@ -9,6 +9,7 @@
     padding: 12px 20px;
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border-color);
+    overflow-x: auto;
 }
 
 .toolbar-actions {
@@ -306,4 +307,9 @@
 
 .toolbar-btn-toggle.active .icon {
     color: var(--text-primary);
+}
+/* Buttons keep their size: the bar scrolls when the window is narrow */
+.toolbar-actions,
+.toolbar-btn {
+    flex: none;
 }

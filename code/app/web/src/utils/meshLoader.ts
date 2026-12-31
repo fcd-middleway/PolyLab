@@ -127,11 +127,13 @@ function readFileAsText(file: File): Promise<string> {
  * @param dropZone - Element to setup as drop zone
  * @param onLoad - Callback when file is dropped and loaded
  * @param onError - Callback when loading fails
+ * @param filesHandler - Gives the handler taking all dropped files, if the project has one
  */
 export function setupDropZone(
     dropZone: HTMLElement,
     onLoad: MeshLoadCallback,
-    onError: ErrorCallback
+    onError: ErrorCallback,
+    filesHandler: () => ((files: File[]) => Promise<void>) | null = () => null
 ): void {
     // Prevent default drag behaviors
     ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
@@ -160,6 +162,12 @@ export function setupDropZone(
         const files = (e as DragEvent).dataTransfer?.files;
         if (!files || files.length === 0) {
             meshLogger.debug('Drop event with no files');
+            return;
+        }
+
+        const handler = filesHandler();
+        if (handler) {
+            await handler(Array.from(files));
             return;
         }
 

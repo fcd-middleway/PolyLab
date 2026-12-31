@@ -303,6 +303,61 @@ fn lossless_files_restore_every_bit() {
     }
 }
 
+/// Signatures of the vertices and faces, whatever their order. Each round takes in one more ring
+/// of neighbours, which tells apart vertices at the same place but connected differently.
+fn signatures(m: &PolyMesh) -> (Vec<u64>, Vec<u64>) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |f: &dyn Fn(&mut DefaultHasher)| {
+        let mut h = DefaultHasher::new();
+        f(&mut h);
+        h.finish()
+    };
+    let bits = |v: &[f32], h: &mut DefaultHasher| v.iter().for_each(|&x| (x + 0.0).to_bits().hash(h));
+    let mut verts: Vec<u64> = m.positions.iter().map(|p| hash(&|h| bits(p, h))).collect();
+    let mut faces = vec![];
+    for _ in 0..8 {
+        let mut next: Vec<u64> = verts.iter().map(|v| hash(&|h| v.hash(h))).collect();
+        faces = (0..m.num_faces()).map(|f| {
+            let corners = m.face(f);
+            corners.clone().map(|first| {
+                let seen = hash(&|h| {
+                    m.face_materials[f].hash(h);
+                    for c in (first..corners.end).chain(corners.start..first) {
+                        verts[m.corner_vertices[c] as usize].hash(h);
+                        if let Some(uv) = m.uvs.get(m.corner_uvs[c] as usize) {
+                            bits(uv, h);
+                        }
+                    }
+                });
+                let v = &mut next[m.corner_vertices[first] as usize];
+                *v = v.wrapping_add(seen);
+                seen
+            }).fold(0, u64::wrapping_add)
+        }).collect();
+        verts = next;
+    }
+    verts.sort_unstable();
+    faces.sort_unstable();
+    (verts, faces)
+}
+
+#[test]
+fn exported_obj_has_the_connectivity_of_the_input() {
+    // The first one has thousands of vertices at the same place as others.
+    for path in ["wall-e/walle with textures.obj", "examples/dragon-23k.obj", "compression/non_manifold/t_junction.obj"] {
+        let m = asset(path);
+        for link in [false, true] {
+            let o = Options { lossless: true, merge_vertices: false, link_components: link, ..Default::default() };
+            let (bytes, _) = compress(&m, &[], &o, &mut |_, _| {}).unwrap();
+            let mut d = Decoder::new();
+            d.push(&bytes);
+            while d.step().unwrap().is_some() {}
+            let out = PolyMesh::from_obj(&d.to_poly_mesh().unwrap().to_obj()).unwrap();
+            assert!(signatures(&out) == signatures(&m), "{path}, link {link}");
+        }
+    }
+}
+
 #[test]
 fn linked_components_reduce_to_one_point_and_come_back_separate() {
     let m = asset("wall-e/walle with textures.obj");

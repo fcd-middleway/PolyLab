@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! plyc compress in.obj out.plyc [--bits N] [--metric NAME] [--floor N] [--lossless]
-//!      [--link] [--order thesis|gain|proportional] [--views N]
+//!      [--keep] [--link] [--order thesis|gain|proportional] [--views N]
 //! plyc info in.plyc            size and error of each level of detail
 //! plyc rate in.obj [...]       size, times, error (1e-4 of the diagonal) and share of the area seen from behind at the rates of the
 //!                              thesis (table 4.2), without textures
@@ -60,6 +60,7 @@ fn main() {
                 _ => o.multiplex = Multiplex::Thesis { views },
             }
             o.lossless = a.iter().any(|x| x == "--lossless");
+            o.merge_vertices = !a.iter().any(|x| x == "--keep");
             o.link_components = a.iter().any(|x| x == "--link");
             let t = Instant::now();
             let mut stage = (String::new(), Instant::now());

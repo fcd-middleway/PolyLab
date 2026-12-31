@@ -109,6 +109,7 @@ struct JsOptions {
     metric: String,
     alpha: f32,
     texture_floor: u8,
+    merge_vertices: bool,
     link_components: bool,
     lossless: bool,
     /// Thesis, Gain or Proportional.
@@ -125,6 +126,7 @@ impl Default for JsOptions {
             metric: "Combined".into(),
             alpha: o.alpha,
             texture_floor: o.texture_floor,
+            merge_vertices: true,
             link_components: false,
             lossless: false,
             multiplex: "Thesis".into(),
@@ -272,6 +274,7 @@ impl CompressionSource {
             metric: MetricKind::from_name(&o.metric).ok_or_else(|| js_err(format!("Unknown metric: {}", o.metric)))?,
             alpha: o.alpha.clamp(0.0, 1.0),
             texture_floor: o.texture_floor,
+            merge_vertices: o.merge_vertices,
             link_components: o.link_components,
             lossless: o.lossless,
             multiplex: match o.multiplex.as_str() {

@@ -13,7 +13,7 @@ export class CompressionStageParameters implements UIComponent {
     element: HTMLElement;
     private values = {
         positionBits: 12, uvBits: 12, metric: 'Combined', textureFloor: 4,
-        multiplex: 'Gain' as CompressOptions['multiplex'], lossless: false, linkComponents: false, exportFormat: 'plyc' as ExportFormat,
+        multiplex: 'Gain' as CompressOptions['multiplex'], lossless: false, mergeVertices: true, linkComponents: false, exportFormat: 'plyc' as ExportFormat,
     };
 
     private stage = 'load';
@@ -81,6 +81,7 @@ export class CompressionStageParameters implements UIComponent {
             compress: () => this.section('🗜️ Compress',
                 'Simplifies the mesh by waves of edge contractions and codes how to undo each of them.', `
                 ${this.toggle('lossless', 'Lossless: exact coordinates and pixels')}
+                ${this.toggle('mergeVertices', 'Merge vertices at the same position')}
                 ${this.bits('positionBits', 'Position precision')}
                 ${this.bits('uvBits', 'Texture coordinate precision')}
                 ${this.select('metric', 'Metric', [
@@ -93,7 +94,7 @@ export class CompressionStageParameters implements UIComponent {
                     ['Proportional', 'Even split (fastest)']])}
                 ${this.toggle('linkComponents', 'Link separate parts')}`,
                 this.values.lossless
-                    ? 'The last packet restores the original coordinates bit for bit. Levels before it use the precision above.'
+                    ? 'The last packet restores the original coordinates bit for bit. Levels before it use the precision above. Untick the merge to get back exactly the same vertices and faces, in another order.'
                     : 'Positions and texture coordinates are rounded to this precision. After that, the mesh is coded without loss.'),
             stream: () => this.section('📡 Stream',
                 'Decodes the compressed file as its bytes arrive, at the bandwidth chosen in the player.', '',
@@ -174,7 +175,7 @@ export class CompressionStageParameters implements UIComponent {
             </div>`;
     }
 
-    private toggle(key: 'lossless' | 'linkComponents', label: string): string {
+    private toggle(key: 'lossless' | 'mergeVertices' | 'linkComponents', label: string): string {
         return `
             <label class="param-item param-check">
                 <input type="checkbox" data-param="${key}" ${this.values[key] ? 'checked' : ''} /> ${label}

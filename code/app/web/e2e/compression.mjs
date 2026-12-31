@@ -201,6 +201,21 @@ try {
     await page.click('#execute-all-btn');
     await status('Received and displayed');
 
+    // Without the merge, the exported OBJ has as many vertices and faces as the original file.
+    await page.selectOption('#example-select', 'wall-e');
+    await status('Press Run All');
+    await page.click('[data-stage-id="compress"]');
+    await page.uncheck('[data-param="mergeVertices"]');
+    await page.selectOption('#param-multiplex', 'Proportional');
+    await page.click('#execute-all-btn');
+    await status('Received and displayed');
+    await page.click('[data-stage-id="export"]');
+    await page.selectOption('#param-exportFormat', 'obj');
+    const [file] = await Promise.all([page.waitForEvent('download'), page.click('#execute-stage-btn')]);
+    const obj = await readFile(await file.path(), 'utf8');
+    const lines = (kind) => obj.match(new RegExp(`^${kind} `, 'gm')).length;
+    check('the exported OBJ is complete', lines('v') === 21360 && lines('f') === 18080, `${lines('v')} vertices, ${lines('f')} faces`);
+
     await page.click('#mode-batch');
     await page.click('#batch-test-btn');
     await status('Batch test: \\d+/\\d+');

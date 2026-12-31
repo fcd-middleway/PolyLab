@@ -29,6 +29,20 @@ Réglages par défaut (12 bits). Temps mesurés dans une machine virtuelle, sur 
 
 Le Dragon a 401 236 sommets codés : ceux qui tombent au même endroit après quantification sont fusionnés. La thèse donne 23,65 bits par sommet pour ce modèle (chapitre 4). La comparaison reste indicative, car le modèle et son prétraitement peuvent différer.
 
+## Le maillage décompressé est-il identique ?
+
+Vérifié sur les exemples de l'application, les maillages de test et les Dragons, en exportant le résultat en OBJ puis en le comparant au fichier d'entrée, sans tenir compte de l'ordre.
+
+| Réglage | Connectivité | Coordonnées |
+|---|---|---|
+| Par défaut (12 bits) | Celle du maillage préparé : les sommets qui tombent au même endroit sont fusionnés, et les faces réduites à une ligne disparaissent | Arrondies |
+| Sans perte | Pareil, mais seuls les sommets aux coordonnées strictement égales sont fusionnés | Exactes |
+| « Merge vertices at the same position » décochée | Celle du fichier d'entrée | Arrondies, ou exactes avec le mode sans perte |
+
+La fusion compte surtout pour deux modèles. Wall-E passe de 21 360 à 9 693 sommets, sans perdre de face. Le Dragon à 437 645 sommets en perd 8 %, et 68 556 faces sur 871 414. Garder tous les sommets coûte 4 % de fichier en plus pour Wall-E et 7 % pour ce Dragon.
+
+L'OBJ exporté n'est jamais identique octet par octet : l'ordre des sommets et des faces change, et les normales, commentaires et noms de groupes ne sont pas conservés. Une face qui passe deux fois par le même sommet est découpée en boucles simples pendant la préparation.
+
 ## Très gros maillages
 
 Mesures dans le navigateur, avec d'autres tests en parallèle. Le temps est proportionnel au nombre de sommets.

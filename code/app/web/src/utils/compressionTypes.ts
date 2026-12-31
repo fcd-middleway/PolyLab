@@ -58,6 +58,8 @@ export interface CompressOptions {
     uvBits: number;
     metric: string;
     textureFloor: number;
+    /** Vertices at the same position become one. Without it, the connectivity of the file is kept as it is. */
+    mergeVertices: boolean;
     linkComponents: boolean;
     lossless: boolean;
     /** Interleaving of mesh and texture packets. */

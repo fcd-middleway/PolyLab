@@ -6,13 +6,14 @@ use wgpu;
 use wgpu::util::DeviceExt;
 use polylab_core::Mesh;
 
-/// Vertex format for GPU rendering (position + color + normal)
+/// Vertex format for GPU rendering (position + color + normal + texture coordinates)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuVertex {
     pub position: [f32; 3],
     pub color: [f32; 3],  // RGB color
     pub normal: [f32; 3], // Normal vector for lighting
+    pub uv: [f32; 2],     // Texture coordinates (origin at the top left)
 }
 
 impl GpuVertex {
@@ -39,6 +40,12 @@ impl GpuVertex {
                     offset: (std::mem::size_of::<[f32; 3]>() * 2) as wgpu::BufferAddress,
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x3,
+                },
+                // Texture coordinates (location = 3), read by the textured pipeline only
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; 3]>() * 3) as wgpu::BufferAddress,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x2,
                 },
             ],
         }
@@ -74,6 +81,7 @@ impl MeshGPU {
                     position: [v.position.x, v.position.y, v.position.z],
                     color: [color.x, color.y, color.z],
                     normal: [normal.x, normal.y, normal.z],
+                    uv: v.tex_coords.map_or([0.0; 2], |t| [t.0, t.1]),
                 }
             })
             .collect();
@@ -140,8 +148,8 @@ mod tests {
     #[test]
     fn test_gpu_vertex_layout() {
         let layout = GpuVertex::desc();
-        assert_eq!(layout.array_stride, 36); // 9 floats * 4 bytes (position + color + normal)
-        assert_eq!(layout.attributes.len(), 3);
+        assert_eq!(layout.array_stride, 44); // 11 floats * 4 bytes (position + color + normal + uv)
+        assert_eq!(layout.attributes.len(), 4);
         assert_eq!(layout.attributes[0].shader_location, 0); // position
         assert_eq!(layout.attributes[1].shader_location, 1); // color
         assert_eq!(layout.attributes[2].shader_location, 2); // normal
@@ -162,6 +170,7 @@ mod tests {
             position: [cpu_vertex.position.x, cpu_vertex.position.y, cpu_vertex.position.z],
             color: [color.x, color.y, color.z],
             normal: [normal.x, normal.y, normal.z],
+            uv: [0.0; 2],
         };
 
         assert_eq!(gpu_vertex.position, [1.0, 2.0, 3.0]);
@@ -192,8 +201,9 @@ mod tests {
             position: [1.0, 2.0, 3.0],
             color: [0.5, 0.5, 0.5],
             normal: [0.0, 1.0, 0.0],
+            uv: [0.0; 2],
         };
         let bytes: &[u8] = bytemuck::bytes_of(&vertex);
-        assert_eq!(bytes.len(), 36); // 9 floats * 4 bytes (position + color + normal)
+        assert_eq!(bytes.len(), 44); // 11 floats * 4 bytes (position + color + normal + uv)
     }
 }

@@ -220,6 +220,12 @@ fn file_round_trip_with_texture() {
         assert!(d.mesh().unwrap().canonical() == full.canonical());
         assert_eq!(d.texture(0).unwrap().to_rgba(4096), (96, 64, checker(96, 64)));
         assert_eq!(h.materials, [("a".to_string(), Some(0))]);
+        let max = (0..3).map(|k| full.verts.iter().map(|v| v.pos[k]).max().unwrap() as u32).collect::<Vec<_>>();
+        assert_eq!(h.extent.to_vec(), max);
+        // The same level, through an OBJ file.
+        let obj = PolyMesh::from_obj(&d.to_poly_mesh().unwrap().to_obj()).unwrap();
+        let (again, ..) = CodecMesh::build(&obj, opt.position_bits, opt.uv_bits, true, false).unwrap();
+        assert!(again.canonical() == full.canonical());
     }
 }
 

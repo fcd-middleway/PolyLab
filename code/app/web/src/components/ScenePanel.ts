@@ -219,6 +219,13 @@ export class ScenePanel implements UIComponent {
     }
 
     /**
+     * Update the counts shown for a mesh
+     */
+    updateMeshCounts(id: string, vertices: number, triangles: number): void {
+        this.treeView.updateNode(id, { metadata: { vertices, triangles } });
+    }
+
+    /**
      * Remove a mesh from the scene
      */
     removeMesh(id: string): void {

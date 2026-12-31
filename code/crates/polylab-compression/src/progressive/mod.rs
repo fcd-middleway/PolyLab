@@ -14,6 +14,8 @@ pub mod simplify;
 pub mod stream;
 pub mod texture;
 pub mod wave_codec;
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+pub mod wasm;
 
 pub use error::{geometric_error, GeometricError};
 pub use metrics::MetricKind;

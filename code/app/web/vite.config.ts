@@ -7,10 +7,13 @@ export default defineConfig({
         wasm(),
         topLevelAwait()
     ],
+    worker: {
+        format: 'es'
+    },
     server: {
         fs: {
-            // Allow serving files from the project root (for WASM modules)
-            allow: ['../..']
+            // Allow serving files from the repository root (WASM modules, test assets)
+            allow: ['../../..']
         }
     }
 });

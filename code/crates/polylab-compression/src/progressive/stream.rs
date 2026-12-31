@@ -235,6 +235,7 @@ pub fn compress(
     progress("preprocess", 0.0);
     let (mut m, q, pre) = CodecMesh::build(input, opt.position_bits, opt.uv_bits, opt.merge_vertices, opt.link_components)?;
     let (nv, nf, ne) = (m.num_verts, m.num_faces, m.num_edges);
+    let extent: [u32; 3] = std::array::from_fn(|k| m.verts.iter().map(|v| v.pos[k]).max().unwrap_or(0) as u32);
     let has_uv = input.has_uvs();
     let shape = Shape { has_uv, num_materials: input.materials.len().max(1) as u32 };
     if m.faces.iter().any(|f| f.material as u32 >= shape.num_materials) {
@@ -331,6 +332,7 @@ pub fn compress(
     h.0.push(opt.uv_bits as u8);
     q.pos_min.iter().for_each(|&v| h.f32(v));
     h.f32(q.pos_step);
+    extent.iter().for_each(|&v| h.varint(v as u64));
     if has_uv {
         q.uv_min.iter().for_each(|&v| h.f32(v));
         h.f32(q.uv_step);
@@ -551,6 +553,8 @@ pub struct Header {
     pub position_bits: u8,
     pub uv_bits: u8,
     pub quantizer: Quantizer,
+    /// Largest quantized coordinates (the smallest are 0), to frame the model from the start.
+    pub extent: [u32; 3],
     pub vertices: usize,
     pub faces: usize,
     pub edges: usize,
@@ -613,6 +617,41 @@ impl Decoder {
     }
     pub fn render_mesh(&self) -> Option<RenderMesh> {
         self.open.as_ref().map(|o| RenderMesh::new(&o.mesh, &o.header.quantizer))
+    }
+
+    /// The current level as an exchangeable polygon mesh.
+    pub fn to_poly_mesh(&self) -> Option<PolyMesh> {
+        let o = self.open.as_ref()?;
+        let q = &o.header.quantizer;
+        let mut out = PolyMesh::new();
+        out.materials = o.header.materials.iter().map(|m| m.0.clone()).collect();
+        let mut index = vec![u32::MAX; o.mesh.verts.len()];
+        for (v, vert) in o.mesh.verts.iter().enumerate().filter(|(_, v)| v.alive) {
+            index[v] = out.positions.len() as u32;
+            out.positions.push(q.position(vert.pos));
+        }
+        let mut uv_index = std::collections::HashMap::new();
+        for f in o.mesh.faces.iter().filter(|f| f.alive) {
+            let vs: Vec<u32> = f.corners.iter().map(|c| index[c.v as usize]).collect();
+            let mut uvs = vec![];
+            if o.header.has_uv {
+                for c in &f.corners {
+                    uvs.push(*uv_index.entry(c.uv).or_insert_with(|| {
+                        out.uvs.push(q.uv(c.uv));
+                        out.uvs.len() as u32 - 1
+                    }));
+                }
+            }
+            out.push_face(&vs, &uvs, f.material);
+        }
+        for (a, vert) in o.mesh.verts.iter().enumerate().filter(|(_, v)| v.alive) {
+            for &b in vert.nbrs.iter().filter(|&&b| b > a as u32) {
+                if o.mesh.edge_face_count(a as u32, b) == 0 {
+                    out.lines.push([index[a], index[b as usize]]);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Applies the next packet, or returns `None` if it has not fully arrived (or at the end).
@@ -691,6 +730,7 @@ fn read_header(data: &[u8]) -> Result<Open, String> {
         *v = r.f32()?;
     }
     quantizer.pos_step = r.f32()?;
+    let extent = [r.size()? as u32, r.size()? as u32, r.size()? as u32];
     if has_uv {
         for v in &mut quantizer.uv_min {
             *v = r.f32()?;
@@ -723,7 +763,7 @@ fn read_header(data: &[u8]) -> Result<Open, String> {
     }
     let mesh = read_base(&mut r, nm as u32)?;
     let header = Header {
-        has_uv, linked: flags & 2 != 0, position_bits, uv_bits, quantizer, vertices, faces, edges,
+        has_uv, linked: flags & 2 != 0, position_bits, uv_bits, quantizer, extent, vertices, faces, edges,
         mesh_packets, texture_packets, texture_names, materials,
     };
     Ok(Open {

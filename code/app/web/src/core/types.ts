@@ -52,6 +52,10 @@ export interface FileCallbacks {
     onLoad: (content: string, filename: string) => Promise<void>;
     onError?: (error: string) => void;
     onExport?: () => void;
+    /** Replaces onLoad for projects that take several files, or binary ones. */
+    onFiles?: (files: File[]) => Promise<void>;
+    /** Extensions offered by the file picker (default: .obj). */
+    accept?: string;
 }
 
 /**

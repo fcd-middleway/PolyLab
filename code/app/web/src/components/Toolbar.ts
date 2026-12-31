@@ -86,6 +86,8 @@ export class Toolbar implements UIComponent {
         onError?: (error: string) => void;
         onExport?: () => void;
         onImport?: (bytes: Uint8Array) => void;
+        onFiles?: ((files: File[]) => Promise<void>) | null;
+        accept?: string;
     }): void {
         this.fileToolbar.configure(callbacks);
     }

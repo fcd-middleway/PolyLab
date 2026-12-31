@@ -1,0 +1,738 @@
+//! Compressed file: layout, encoder and incremental decoder. See `docs/COMPRESSION/FORMAT.md`.
+//!
+//! ```text
+//! "PLYC" version  header_len  header  packet*
+//! packet = varint(length * 2 + type)  payload      type: 0 = mesh wave, 1 = texture
+//! ```
+
+use super::mesh::*;
+use super::metrics::{Metric, MetricKind};
+use super::perceptual::{self, Cameras, Luma, Reference};
+use super::render_mesh::RenderMesh;
+use super::simplify::{decimate, WaveSize};
+use super::texture::{TextureInfo, TextureState};
+use super::wave_codec::*;
+use crate::entropy::binary::{BinaryDecoder, BinaryEncoder};
+use polylab_core::PolyMesh;
+use smallvec::SmallVec;
+
+pub const MAGIC: &[u8; 4] = b"PLYC";
+pub const VERSION: u8 = 1;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Bits per coordinate (`QG`).
+    pub position_bits: u32,
+    /// Bits per texture coordinate (`QT`).
+    pub uv_bits: u32,
+    pub metric: MetricKind,
+    /// Share of geometry in the combined metric.
+    pub alpha: f32,
+    pub wave: WaveSize,
+    pub merge_vertices: bool,
+    pub link_components: bool,
+    /// Lowest texture priority kept; 0 is lossless.
+    pub texture_floor: u8,
+    /// Order the packets by visual gain. Otherwise mesh and texture advance at equal pace.
+    pub perceptual: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            position_bits: 12,
+            uv_bits: 12,
+            metric: MetricKind::Combined,
+            alpha: 0.5,
+            wave: WaveSize::Dynamic(1.0),
+            merge_vertices: true,
+            link_components: false,
+            texture_floor: 4,
+            perceptual: true,
+        }
+    }
+}
+
+/// An image and the materials that use it.
+pub struct InputTexture {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub materials: Vec<u16>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CompressionReport {
+    pub vertices: usize,
+    pub faces: usize,
+    pub edges: usize,
+    pub waves: usize,
+    pub packets: usize,
+    pub header_bytes: usize,
+    pub mesh_bytes: usize,
+    pub texture_bytes: usize,
+    pub total_bytes: usize,
+    pub preprocess: PreprocessReport,
+}
+
+struct Writer(Vec<u8>);
+impl Writer {
+    fn varint(&mut self, mut v: u64) {
+        while v >= 128 {
+            self.0.push(v as u8 | 128);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        self.varint(s.len() as u64);
+        self.0.extend(s.as_bytes());
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+const BAD_HEADER: &str = "Corrupt compressed file (invalid header)";
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if n > self.0.len() {
+            return Err(BAD_HEADER.into());
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn varint(&mut self) -> Result<u64, String> {
+        match varint(self.0) {
+            Ok(Some((v, n))) => {
+                self.0 = &self.0[n..];
+                Ok(v)
+            }
+            _ => Err(BAD_HEADER.into()),
+        }
+    }
+    fn size(&mut self) -> Result<usize, String> {
+        usize::try_from(self.varint()?).ok().filter(|&v| v < 1 << 31).ok_or_else(|| BAD_HEADER.into())
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        let v = f32::from_le_bytes(self.take(4)?.try_into().unwrap());
+        if v.is_finite() { Ok(v) } else { Err(BAD_HEADER.into()) }
+    }
+    fn str(&mut self) -> Result<String, String> {
+        let n = self.size()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| BAD_HEADER.into())
+    }
+}
+
+/// `Ok(None)` when more bytes are needed.
+fn varint(b: &[u8]) -> Result<Option<(u64, usize)>, String> {
+    let mut v = 0u64;
+    for (i, &x) in b.iter().enumerate().take(9) {
+        v |= ((x & 127) as u64) << (7 * i);
+        if x < 128 {
+            return Ok(Some((v, i + 1)));
+        }
+    }
+    if b.len() >= 9 { Err("Corrupt compressed file (invalid length)".into()) } else { Ok(None) }
+}
+
+fn write_base(w: &mut Writer, m: &CodecMesh) {
+    w.varint(m.verts.len() as u64);
+    w.varint(m.num_edges as u64);
+    w.varint(m.faces.len() as u64);
+    let zig = |v: i32| ((v << 1) ^ (v >> 31)) as u32 as u64;
+    let mut prev = [0; 3];
+    for v in &m.verts {
+        for k in 0..3 {
+            w.varint(zig(v.pos[k] - prev[k]));
+        }
+        prev = v.pos;
+    }
+    for (i, v) in m.verts.iter().enumerate() {
+        for &n in v.nbrs.iter().filter(|&&n| n as usize > i) {
+            w.varint(i as u64);
+            w.varint(n as u64);
+        }
+    }
+    for f in &m.faces {
+        w.varint(f.corners.len() as u64);
+        w.varint(f.material as u64);
+        for c in &f.corners {
+            w.varint(c.v as u64);
+            w.varint(zig(c.uv[0]));
+            w.varint(zig(c.uv[1]));
+        }
+    }
+}
+
+fn read_base(r: &mut Reader, materials: u32) -> Result<CodecMesh, String> {
+    let bad = || BAD_HEADER.to_string();
+    let (nv, ne, nf) = (r.size()?, r.size()?, r.size()?);
+    if nv > r.0.len() || ne > r.0.len() || nf > r.0.len() {
+        return Err(bad());
+    }
+    let zag = |v: u64| ((v as u32 >> 1) as i32) ^ -((v & 1) as i32);
+    let mut m = CodecMesh::default();
+    let mut prev = [0i32; 3];
+    for _ in 0..nv {
+        for p in &mut prev {
+            *p = p.wrapping_add(zag(r.varint()?));
+            if p.unsigned_abs() > 1 << 24 {
+                return Err(bad());
+            }
+        }
+        m.add_vertex(prev);
+    }
+    for _ in 0..ne {
+        let (a, b) = (r.size()?, r.size()?);
+        if a >= nv || b >= nv || a == b || m.has_edge(a as u32, b as u32) {
+            return Err(bad());
+        }
+        m.add_edge(a as u32, b as u32);
+    }
+    for _ in 0..nf {
+        let n = r.size()?;
+        let mat = r.size()?;
+        if !(3..=r.0.len()).contains(&n) || mat >= materials as usize {
+            return Err(bad());
+        }
+        let mut c: Corners = SmallVec::new();
+        for _ in 0..n {
+            let v = r.size()? as u32;
+            let uv = [zag(r.varint()?), zag(r.varint()?)];
+            if v as usize >= nv || uv.iter().any(|t| t.unsigned_abs() > 1 << 24) || c.iter().any(|x: &Corner| x.v == v) {
+                return Err(bad());
+            }
+            c.push(Corner { v, uv });
+        }
+        if (0..n).any(|i| !m.has_edge(c[i].v, c[(i + 1) % n].v)) {
+            return Err(bad());
+        }
+        m.add_face(c, mat as u16);
+    }
+    Ok(m)
+}
+
+/// Compresses a mesh and its textures. `progress` receives a stage name and a fraction.
+pub fn compress(
+    input: &PolyMesh,
+    textures: &[InputTexture],
+    opt: &Options,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(Vec<u8>, CompressionReport), String> {
+    if !(4..=20).contains(&opt.position_bits) || !(4..=20).contains(&opt.uv_bits) {
+        return Err("Quantization must use between 4 and 20 bits".into());
+    }
+    if textures.len() > 255 {
+        return Err("Too many textures (255 at most)".into());
+    }
+    progress("preprocess", 0.0);
+    let (mut m, q, pre) = CodecMesh::build(input, opt.position_bits, opt.uv_bits, opt.merge_vertices, opt.link_components)?;
+    let (nv, nf, ne) = (m.num_verts, m.num_faces, m.num_edges);
+    let has_uv = input.has_uvs();
+    let shape = Shape { has_uv, num_materials: input.materials.len().max(1) as u32 };
+    if m.faces.iter().any(|f| f.material as u32 >= shape.num_materials) {
+        return Err("A face refers to an unknown material".into());
+    }
+
+    progress("simplify", 0.0);
+    let metric = Metric::new(opt.metric, opt.alpha, &m, has_uv);
+    let waves = decimate(&mut m, &metric, opt.wave, &mut |f| progress("simplify", f));
+
+    // Base mesh, renumbered.
+    let mut base = CodecMesh::default();
+    let mut truth = Truth {
+        source: &m,
+        vert_to_source: Vec::with_capacity(nv),
+        vert_from_source: vec![NONE; m.verts.len()],
+        face_to_source: Vec::with_capacity(nf),
+        wave: &[],
+        record_of: vec![NONE; m.verts.len()],
+    };
+    let alive = || m.verts.iter().enumerate().filter(|(_, v)| v.alive);
+    // Along a coarse space-filling order, so that position differences stay small.
+    let mut order: Vec<usize> = alive().map(|(i, _)| i).collect();
+    order.sort_by_cached_key(|&i| {
+        let p = m.verts[i].pos;
+        (0..21).fold(0u64, |k, b| (0..3).fold(k, |k, a| k | ((p[a] as u64 >> b) & 1) << (3 * b + a)))
+    });
+    for &i in &order {
+        truth.vert_from_source[i] = base.add_vertex(m.verts[i].pos);
+        truth.vert_to_source.push(i as u32);
+    }
+    for (i, v) in alive() {
+        for &w in v.nbrs.iter().filter(|&&w| w > i as u32) {
+            base.add_edge(truth.vert_from_source[i], truth.vert_from_source[w as usize]);
+        }
+    }
+    for (i, f) in m.faces.iter().enumerate().filter(|(_, f)| f.alive) {
+        let c = f.corners.iter().map(|c| Corner { v: truth.vert_from_source[c.v as usize], uv: c.uv }).collect();
+        base.add_face(c, f.material);
+        truth.face_to_source.push(i as u32);
+    }
+    // The decoder reads the edges in this order: neighbour lists must match exactly.
+    let mut header_mesh = Writer(vec![]);
+    write_base(&mut header_mesh, &base);
+    let mut replica = read_base(&mut Reader(&header_mesh.0), shape.num_materials)?;
+
+    progress("encode", 0.0);
+    let seeds = replica.num_verts;
+    let mut model = Model::default();
+    let mut scratch = WaveScratch::default();
+    let mut mesh_packets = Vec::with_capacity(waves.len());
+    for (k, wave) in waves.iter().rev().enumerate() {
+        for (i, r) in wave.iter().enumerate() {
+            truth.record_of[r.s0 as usize] = i as u32;
+        }
+        truth.wave = wave;
+        let mut e = BinaryEncoder::new();
+        let n = code_wave(&mut e, &mut replica, &mut model, shape, seeds, Some(&mut truth), &mut scratch)?;
+        debug_assert_eq!(n, wave.len());
+        for r in wave {
+            truth.record_of[r.s0 as usize] = NONE;
+        }
+        mesh_packets.push(e.finish());
+        progress("encode", (k + 1) as f32 / waves.len() as f32);
+    }
+    debug_assert_eq!(truth.vert_to_source.len(), nv);
+
+    let mut infos = Vec::new();
+    let mut tex_packets: Vec<Vec<Vec<u8>>> = Vec::new();
+    for (i, t) in textures.iter().enumerate() {
+        progress("texture", i as f32 / textures.len() as f32);
+        let s = TextureState::from_rgba(t.width, t.height, &t.rgba, opt.texture_floor)?;
+        infos.push(s.info);
+        tex_packets.push(TextureState::encode(&s));
+    }
+    // Several textures advance together, each at its own proportional pace.
+    let mut tex_order: Vec<(usize, usize)> = tex_packets.iter().enumerate().flat_map(|(t, p)| (0..p.len()).map(move |k| (t, k))).collect();
+    tex_order.sort_by(|a, b| {
+        let f = |x: &(usize, usize)| x.1 as f32 / tex_packets[x.0].len() as f32;
+        f(a).total_cmp(&f(b)).then(a.cmp(b))
+    });
+
+    let mut texture_of = vec![None; shape.num_materials as usize];
+    for (i, t) in textures.iter().enumerate() {
+        for &mat in &t.materials {
+            *texture_of.get_mut(mat as usize).ok_or("A texture refers to an unknown material")? = Some(i);
+        }
+    }
+
+    // Header.
+    let mut h = Writer(vec![]);
+    h.0.push(has_uv as u8 | (opt.link_components as u8) << 1);
+    h.0.push(opt.position_bits as u8);
+    h.0.push(opt.uv_bits as u8);
+    q.pos_min.iter().for_each(|&v| h.f32(v));
+    h.f32(q.pos_step);
+    if has_uv {
+        q.uv_min.iter().for_each(|&v| h.f32(v));
+        h.f32(q.uv_step);
+    }
+    [nv, nf, ne, mesh_packets.len(), tex_order.len()].iter().for_each(|&v| h.varint(v as u64));
+    h.varint(infos.len() as u64);
+    for (i, t) in infos.iter().zip(textures) {
+        h.str(&t.name);
+        h.varint(i.width as u64);
+        h.varint(i.height as u64);
+        h.0.extend([i.planes, i.levels, i.top, i.floor]);
+    }
+    h.varint(shape.num_materials as u64);
+    for i in 0..shape.num_materials as usize {
+        h.str(input.materials.get(i).map_or("", |s| s));
+        h.varint(texture_of[i].map_or(0, |t| t as u64 + 1));
+    }
+    h.0.extend(&header_mesh.0);
+
+    let mut out = Writer(MAGIC.to_vec());
+    out.0.push(VERSION);
+    out.varint(h.0.len() as u64);
+    out.0.extend(&h.0);
+    let header_bytes = out.0.len();
+    let mut report = CompressionReport {
+        vertices: nv,
+        faces: nf,
+        edges: ne,
+        waves: waves.len(),
+        packets: mesh_packets.len() + tex_order.len(),
+        header_bytes,
+        preprocess: pre,
+        ..Default::default()
+    };
+    drop(waves);
+
+    let tex_cost: Vec<usize> = tex_order.iter().map(|&(t, k)| tex_packets[t][k].len()).collect();
+    let plan = if tex_order.is_empty() || mesh_packets.is_empty() {
+        vec![false; mesh_packets.len()].into_iter().chain(vec![true; tex_order.len()]).collect()
+    } else if opt.perceptual {
+        progress("multiplex", 0.0);
+        multiplex(&replica, &q, &header_mesh.0, shape, &mesh_packets, &tex_packets, &tex_order, &infos, textures, &texture_of, &mut |f| {
+            progress("multiplex", f)
+        })?
+    } else {
+        // Same fraction of the bytes on both sides at any time.
+        let (mt, tt) = (mesh_packets.iter().map(Vec::len).sum::<usize>() as f64, tex_cost.iter().sum::<usize>() as f64);
+        let (mut i, mut j, mut mb, mut tb) = (0, 0, 0usize, 0usize);
+        let mut plan = Vec::new();
+        while i < mesh_packets.len() || j < tex_order.len() {
+            let tex = i == mesh_packets.len() || (j < tex_order.len() && (tb as f64) / tt < mb as f64 / mt);
+            if tex { tb += tex_cost[j]; j += 1 } else { mb += mesh_packets[i].len(); i += 1 }
+            plan.push(tex);
+        }
+        plan
+    };
+
+    let (mut i, mut j) = (0, 0);
+    for tex in plan {
+        let before = out.0.len();
+        if tex {
+            let (t, k) = tex_order[j];
+            j += 1;
+            let p = &tex_packets[t][k];
+            out.varint((p.len() as u64 + 1) * 2 + 1);
+            out.0.push(t as u8);
+            out.0.extend(p);
+            report.texture_bytes += out.0.len() - before;
+        } else {
+            let p = &mesh_packets[i];
+            i += 1;
+            out.varint(p.len() as u64 * 2);
+            out.0.extend(p);
+            report.mesh_bytes += out.0.len() - before;
+        }
+    }
+    report.total_bytes = out.0.len();
+    progress("done", 1.0);
+    Ok((out.0, report))
+}
+
+/// Orders the packets: at each step, sends the one with the best visual gain per byte.
+#[allow(clippy::too_many_arguments)]
+fn multiplex(
+    full: &CodecMesh,
+    q: &Quantizer,
+    base: &[u8],
+    shape: Shape,
+    mesh_packets: &[Vec<u8>],
+    tex_packets: &[Vec<Vec<u8>>],
+    tex_order: &[(usize, usize)],
+    infos: &[TextureInfo],
+    textures: &[InputTexture],
+    texture_of: &[Option<usize>],
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<bool>, String> {
+    // More pixels than the views can show would be wasted.
+    const TEXTURE_SIZE: u32 = 2 * perceptual::SIZE as u32;
+    // A single texture packet may show nothing by itself while the next ones do, so the
+    // gain of several packets in a row is considered too.
+    const JUMPS: [usize; 3] = [1, 3, 6];
+    let full_render = RenderMesh::new(full, q);
+    let cameras = Cameras::around(&full_render);
+    let originals: Vec<Luma> = textures.iter()
+        .map(|t| Ok(Luma::from_rgba(shrink(t.width, t.height, &t.rgba, TEXTURE_SIZE))))
+        .collect::<Result<_, String>>()?;
+    let refs: Vec<Reference> = perceptual::shade(&cameras.rasterize(&full_render), &originals, texture_of).into_iter().map(Reference::new).collect();
+    drop((full_render, originals));
+
+    let mut mesh = read_base(&mut Reader(base), shape.num_materials)?;
+    let seeds = mesh.num_verts;
+    let (mut model, mut scratch) = (Model::default(), WaveScratch::default());
+    let mut step_mesh = |i: usize| -> Result<_, String> {
+        code_wave(&mut BinaryDecoder::new(&mesh_packets[i]), &mut mesh, &mut model, shape, seeds, None, &mut scratch)?;
+        Ok(cameras.rasterize(&RenderMesh::new(&mesh, q)))
+    };
+    let mut states: Vec<TextureState> = infos.iter().map(|&i| TextureState::decoder(i)).collect::<Result<_, _>>()?;
+    let luma = |s: &TextureState| Luma::from_rgba(s.to_rgba(TEXTURE_SIZE));
+    let mut now: Vec<Luma> = states.iter().map(luma).collect();
+
+    let mut plan = Vec::with_capacity(mesh_packets.len() + tex_order.len());
+    let (mut i, mut j) = (0, 0);
+    // The base mesh is only points: nothing to see until the first wave.
+    let mut views = step_mesh(0)?;
+    plan.push(false);
+    i += 1;
+    let mut next_views = if i < mesh_packets.len() { Some(step_mesh(i)?) } else { None };
+    // Textures as they will be after each of the next packets.
+    let mut fetched = 0;
+    let mut ahead: std::collections::VecDeque<(usize, Luma)> = Default::default();
+    let value = |v: &[perceptual::ViewBuffer], l: &[Luma]| perceptual::score(&refs, &perceptual::shade(v, l, texture_of));
+    let tex_cost = |j: usize| tex_packets[tex_order[j].0][tex_order[j].1].len() + 4;
+    let mut current = value(&views, &now);
+    while let Some(nv) = next_views.as_ref().filter(|_| j < tex_order.len()) {
+        while ahead.len() < *JUMPS.last().unwrap() && fetched < tex_order.len() {
+            let (t, k) = tex_order[fetched];
+            states[t].decode_packet(&tex_packets[t][k])?;
+            ahead.push_back((t, luma(&states[t])));
+            fetched += 1;
+        }
+        // Invisible gains are floored so that the cheaper packet goes first.
+        let ratio = |s: f32, c: usize| (s - current).max(1e-6) / c as f32;
+        let with_mesh = value(nv, &now);
+        let mesh_ratio = ratio(with_mesh, mesh_packets[i].len() + 2);
+        let mut best = (0, mesh_ratio, 0.0);
+        let reach = ahead.len();
+        for n in JUMPS.into_iter().filter(|&n| n <= reach) {
+            // Swap the future textures in, look, and swap them back.
+            (0..n).for_each(|k| std::mem::swap(&mut now[ahead[k].0], &mut ahead[k].1));
+            let s = value(&views, &now);
+            (0..n).rev().for_each(|k| std::mem::swap(&mut now[ahead[k].0], &mut ahead[k].1));
+            let r = ratio(s, (j..j + n).map(tex_cost).sum());
+            if r > best.1 {
+                best = (n, r, s);
+            }
+        }
+        if best.0 > 0 {
+            for (t, l) in ahead.drain(..best.0) {
+                now[t] = l;
+                plan.push(true);
+                j += 1;
+            }
+            current = best.2;
+        } else {
+            views = next_views.take().unwrap();
+            current = with_mesh;
+            plan.push(false);
+            i += 1;
+            next_views = if i < mesh_packets.len() { Some(step_mesh(i)?) } else { None };
+        }
+        progress((i + j) as f32 / (mesh_packets.len() + tex_order.len()) as f32);
+    }
+    plan.resize(plan.len() + mesh_packets.len() - i, false);
+    plan.resize(plan.len() + tex_order.len() - j, true);
+    Ok(plan)
+}
+
+/// Box-filtered reduction by powers of two.
+fn shrink(w: u32, h: u32, px: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
+    let mut k = 1;
+    while w.max(h).div_ceil(k) > max {
+        k *= 2;
+    }
+    if k == 1 {
+        return (w, h, px.to_vec());
+    }
+    let (ow, oh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut out = Vec::with_capacity((ow * oh * 4) as usize);
+    for y in 0..oh {
+        for x in 0..ow {
+            let (mut s, mut n) = ([0u32; 4], 0);
+            for yy in y * k..((y + 1) * k).min(h) {
+                for p in px[((yy * w + x * k) * 4) as usize..((yy * w + ((x + 1) * k).min(w)) * 4) as usize].chunks_exact(4) {
+                    (0..4).for_each(|c| s[c] += p[c] as u32);
+                    n += 1;
+                }
+            }
+            out.extend(s.map(|v| (v / n) as u8));
+        }
+    }
+    (ow, oh, out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The header was read: the base mesh is available.
+    Header,
+    Mesh,
+    /// Texture number.
+    Texture(usize),
+}
+
+/// What the header announces.
+#[derive(Clone, Debug)]
+pub struct Header {
+    pub has_uv: bool,
+    pub linked: bool,
+    pub position_bits: u8,
+    pub uv_bits: u8,
+    pub quantizer: Quantizer,
+    pub vertices: usize,
+    pub faces: usize,
+    pub edges: usize,
+    pub mesh_packets: usize,
+    pub texture_packets: usize,
+    pub texture_names: Vec<String>,
+    pub materials: Vec<(String, Option<usize>)>,
+}
+
+struct Open {
+    header: Header,
+    mesh: CodecMesh,
+    seeds: usize,
+    model: Model,
+    scratch: WaveScratch,
+    textures: Vec<TextureState>,
+    shape: Shape,
+}
+
+/// Decoder fed with bytes as they arrive. Each [`Decoder::step`] applies one packet.
+#[derive(Default)]
+pub struct Decoder {
+    pending: Vec<u8>,
+    start: usize,
+    consumed: usize,
+    open: Option<Box<Open>>,
+    pub mesh_done: usize,
+    pub texture_done: usize,
+    failed: bool,
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 1 << 16 && self.start * 2 > self.pending.len() {
+            self.pending.drain(..self.start);
+            self.start = 0;
+        }
+        self.pending.extend_from_slice(bytes);
+    }
+
+    pub fn header(&self) -> Option<&Header> {
+        self.open.as_ref().map(|o| &o.header)
+    }
+    pub fn mesh(&self) -> Option<&CodecMesh> {
+        self.open.as_ref().map(|o| &o.mesh)
+    }
+    pub fn texture(&self, i: usize) -> Option<&TextureState> {
+        self.open.as_ref()?.textures.get(i)
+    }
+    /// Bytes used by the packets applied so far.
+    pub fn consumed(&self) -> usize {
+        self.consumed
+    }
+    pub fn finished(&self) -> bool {
+        self.header().is_some_and(|h| h.mesh_packets == self.mesh_done && h.texture_packets == self.texture_done)
+    }
+    pub fn render_mesh(&self) -> Option<RenderMesh> {
+        self.open.as_ref().map(|o| RenderMesh::new(&o.mesh, &o.header.quantizer))
+    }
+
+    /// Applies the next packet, or returns `None` if it has not fully arrived (or at the end).
+    pub fn step(&mut self) -> Result<Option<Event>, String> {
+        if self.failed {
+            return Err("Decoding stopped after an error in the file".into());
+        }
+        let r = self.try_step();
+        self.failed = r.is_err();
+        r
+    }
+
+    fn try_step(&mut self) -> Result<Option<Event>, String> {
+        let data = &self.pending[self.start..];
+        let Some(o) = &mut self.open else {
+            let n = data.len().min(4);
+            if data[..n] != MAGIC[..n] {
+                return Err("This is not a PolyLab compressed file".into());
+            }
+            if data.len() < 6 {
+                return Ok(None);
+            }
+            if data[4] != VERSION {
+                return Err(format!("Unsupported file version ({})", data[4]));
+            }
+            let Some((len, k)) = varint(&data[5..])? else { return Ok(None) };
+            let end = (len as usize).saturating_add(5 + k);
+            if data.len() < end {
+                return Ok(None);
+            }
+            self.open = Some(Box::new(read_header(&data[5 + k..end])?));
+            self.start += end;
+            self.consumed += end;
+            return Ok(Some(Event::Header));
+        };
+        if self.mesh_done == o.header.mesh_packets && self.texture_done == o.header.texture_packets {
+            return Ok(None);
+        }
+        let Some((v, k)) = varint(data)? else { return Ok(None) };
+        let end = ((v >> 1) as usize).saturating_add(k);
+        if data.len() < end {
+            return Ok(None);
+        }
+        let payload = &data[k..end];
+        let event = if v & 1 == 0 {
+            if self.mesh_done == o.header.mesh_packets {
+                return Err("Corrupt compressed file (unexpected mesh packet)".into());
+            }
+            let mut d = BinaryDecoder::new(payload);
+            code_wave(&mut d, &mut o.mesh, &mut o.model, o.shape, o.seeds, None, &mut o.scratch)?;
+            if d.overrun() || o.mesh.num_verts > o.header.vertices || o.mesh.num_faces > o.header.faces {
+                return Err("Corrupt compressed file (inconsistent mesh data)".into());
+            }
+            self.mesh_done += 1;
+            Event::Mesh
+        } else {
+            let (&t, rest) = payload.split_first().ok_or("Corrupt compressed file (empty packet)")?;
+            let tex = o.textures.get_mut(t as usize).ok_or("Corrupt compressed file (unknown texture)")?;
+            tex.decode_packet(rest)?;
+            self.texture_done += 1;
+            Event::Texture(t as usize)
+        };
+        self.start += end;
+        self.consumed += end;
+        Ok(Some(event))
+    }
+}
+
+fn read_header(data: &[u8]) -> Result<Open, String> {
+    let mut r = Reader(data);
+    let flags = r.u8()?;
+    let has_uv = flags & 1 != 0;
+    let (position_bits, uv_bits) = (r.u8()?, r.u8()?);
+    let mut quantizer = Quantizer { pos_min: [0.0; 3], pos_step: 1.0, uv_min: [0.0; 2], uv_step: 1.0 };
+    for v in &mut quantizer.pos_min {
+        *v = r.f32()?;
+    }
+    quantizer.pos_step = r.f32()?;
+    if has_uv {
+        for v in &mut quantizer.uv_min {
+            *v = r.f32()?;
+        }
+        quantizer.uv_step = r.f32()?;
+    }
+    let [vertices, faces, edges, mesh_packets, texture_packets] = [r.size()?, r.size()?, r.size()?, r.size()?, r.size()?];
+    let nt = r.size()?;
+    let (mut textures, mut texture_names) = (Vec::new(), Vec::new());
+    let mut pixels = 0u64;
+    for _ in 0..nt {
+        texture_names.push(r.str()?);
+        let (w, h) = (r.size()? as u32, r.size()? as u32);
+        let info = TextureInfo { width: w, height: h, planes: r.u8()?, levels: r.u8()?, top: r.u8()?, floor: r.u8()? };
+        pixels += w as u64 * h as u64;
+        if pixels > 1 << 28 {
+            return Err(BAD_HEADER.into());
+        }
+        textures.push(TextureState::decoder(info)?);
+    }
+    let nm = r.size()?;
+    let mut materials = Vec::new();
+    for _ in 0..nm {
+        let name = r.str()?;
+        let t = r.size()?;
+        if t > nt {
+            return Err(BAD_HEADER.into());
+        }
+        materials.push((name, t.checked_sub(1)));
+    }
+    let mesh = read_base(&mut r, nm as u32)?;
+    let header = Header {
+        has_uv, linked: flags & 2 != 0, position_bits, uv_bits, quantizer, vertices, faces, edges,
+        mesh_packets, texture_packets, texture_names, materials,
+    };
+    Ok(Open {
+        seeds: mesh.num_verts,
+        mesh,
+        model: Model::default(),
+        scratch: WaveScratch::default(),
+        textures,
+        shape: Shape { has_uv, num_materials: nm as u32 },
+        header,
+    })
+}

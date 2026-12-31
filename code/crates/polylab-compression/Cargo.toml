@@ -28,3 +28,6 @@ wasm = ["wasm-bindgen", "serde-wasm-bindgen", "js-sys"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

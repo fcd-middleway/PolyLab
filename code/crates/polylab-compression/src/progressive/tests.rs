@@ -136,7 +136,7 @@ pub fn grid(n: u32, seed: u64) -> PolyMesh {
 
 #[test]
 fn random_soups_are_lossless() {
-    for seed in 0..3000 {
+    for seed in 0..if cfg!(debug_assertions) { 600 } else { 3000 } {
         let mut rng = StdRng::seed_from_u64(seed);
         let m = soup(&mut rng);
         let kind = [MetricKind::EdgeLength, MetricKind::Geometry, MetricKind::Texture, MetricKind::Combined][seed as usize % 4];
@@ -169,4 +169,120 @@ fn textured_grid_with_a_seam_is_lossless_and_small() {
     let bpv = bits as f64 / m.positions.len() as f64;
     eprintln!("grid: {bpv:.1} bits per vertex");
     assert!(bpv < 40.0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Whole files
+// ---------------------------------------------------------------------------------------
+
+use super::stream::*;
+
+fn checker(w: u32, h: u32) -> Vec<u8> {
+    (0..w * h).flat_map(|i| {
+        let (x, y) = (i % w, i / w);
+        if (x / 8 + y / 8) % 2 == 0 { [230, (x * 2 % 256) as u8, 40, 255] } else { [20, 60, (y * 2 % 256) as u8, 255] }
+    }).collect()
+}
+
+fn textured_file(opt: &Options) -> (PolyMesh, Vec<u8>) {
+    let m = grid(16, 2);
+    let tex = [InputTexture { name: "checker.png".into(), width: 96, height: 64, rgba: checker(96, 64), materials: vec![0] }];
+    let (bytes, r) = compress(&m, &tex, opt, &mut |_, _| {}).unwrap();
+    assert_eq!(r.total_bytes, bytes.len());
+    assert_eq!(r.total_bytes, r.header_bytes + r.mesh_bytes + r.texture_bytes);
+    (m, bytes)
+}
+
+#[test]
+fn file_round_trip_with_texture() {
+    for perceptual in [false, true] {
+        let opt = Options { texture_floor: 0, perceptual, ..Default::default() };
+        let (m, bytes) = textured_file(&opt);
+        let (full, q, _) = CodecMesh::build(&m, opt.position_bits, opt.uv_bits, true, false).unwrap();
+        // Fed in uneven pieces, as from a network.
+        let mut d = Decoder::new();
+        let (mut last, mut packets) = (0, 0);
+        for piece in bytes.chunks(37) {
+            d.push(piece);
+            while d.step().unwrap().is_some() {
+                packets += 1;
+                let n = d.mesh().unwrap().num_verts;
+                assert!(n >= last, "a level of detail lost vertices");
+                last = n;
+                d.render_mesh().unwrap();
+            }
+        }
+        assert!(d.finished());
+        assert_eq!(d.consumed(), bytes.len());
+        let h = d.header().unwrap();
+        assert_eq!(packets, 1 + h.mesh_packets + h.texture_packets);
+        assert_eq!(h.quantizer, q);
+        assert!(d.mesh().unwrap().canonical() == full.canonical());
+        assert_eq!(d.texture(0).unwrap().to_rgba(4096), (96, 64, checker(96, 64)));
+        assert_eq!(h.materials, [("a".to_string(), Some(0))]);
+    }
+}
+
+#[test]
+fn quantized_positions_stay_within_half_a_step() {
+    let m = grid(16, 2);
+    let (c, q, _) = CodecMesh::build(&m, 10, 10, false, false).unwrap();
+    for (a, b) in m.positions.iter().zip(&c.verts) {
+        for (x, y) in a.iter().zip(q.position(b.pos)) {
+            assert!((x - y).abs() <= q.pos_step * 0.501);
+        }
+    }
+}
+
+#[test]
+fn tiny_and_empty_meshes() {
+    for obj in ["v 1 2 3\n", "v 0 0 0\nv 0 0 0\n", "v 0 0 0\nv 1 0 0\nl 1 2\n", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"] {
+        let m = PolyMesh::from_obj(obj).unwrap();
+        let (bytes, _) = compress(&m, &[], &Options::default(), &mut |_, _| {}).unwrap();
+        let mut d = Decoder::new();
+        d.push(&bytes);
+        while d.step().unwrap().is_some() {}
+        assert!(d.finished(), "{obj}");
+    }
+}
+
+#[test]
+fn damaged_files_give_errors_not_crashes() {
+    let (_, bytes) = textured_file(&Options::default());
+    let run = |b: &[u8]| {
+        let mut d = Decoder::new();
+        d.push(b);
+        while let Ok(Some(_)) = d.step() {
+            d.mesh().unwrap().validate().unwrap();
+        }
+        d.finished()
+    };
+    assert!(run(&bytes));
+    for n in (0..bytes.len()).step_by(41) {
+        assert!(!run(&bytes[..n]), "truncated at {n}");
+    }
+    let mut rng = StdRng::seed_from_u64(9);
+    for _ in 0..if cfg!(debug_assertions) { 300 } else { 3000 } {
+        let mut b = bytes.clone();
+        for _ in 0..rng.gen_range(1..4) {
+            let i = rng.gen_range(0..b.len());
+            b[i] = rng.gen();
+        }
+        run(&b);
+    }
+}
+
+#[test]
+fn wall_e_is_lossless() {
+    let m = asset("wall-e/walle with textures.obj");
+    let opt = Options::default();
+    let (bytes, r) = compress(&m, &[], &opt, &mut |_, _| {}).unwrap();
+    let (full, _, _) = CodecMesh::build(&m, 12, 12, true, false).unwrap();
+    let mut d = Decoder::new();
+    d.push(&bytes);
+    while d.step().unwrap().is_some() {}
+    assert!(d.finished() && d.mesh().unwrap().canonical() == full.canonical());
+    // Every component ends up as a single point, as in the thesis.
+    assert_eq!(r.preprocess.components, 119);
+    assert!(bytes.len() < 75_000, "{} bytes", bytes.len());
 }

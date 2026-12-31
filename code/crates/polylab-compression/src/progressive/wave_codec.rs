@@ -336,7 +336,10 @@ fn code_uv<C: Coder>(c: &mut C, model: &mut Model, slot: usize, list: &[Uv], tar
         return list[i];
     }
     let from = list.first().copied().unwrap_or([0, 0]);
-    std::array::from_fn(|k| from[k].wrapping_add(c.int(&mut model.uv_new[k], target[k].wrapping_sub(from[k]))))
+    // The clamp only matters for corrupt files.
+    std::array::from_fn(|k| {
+        from[k].wrapping_add(c.int(&mut model.uv_new[k], target[k].wrapping_sub(from[k]))).clamp(-(1 << 24), 1 << 24)
+    })
 }
 
 fn code_split<C: Coder>(

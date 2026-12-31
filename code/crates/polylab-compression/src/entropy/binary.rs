@@ -118,6 +118,15 @@ impl BinaryEncoder {
         Self { low: 0, range: u32::MAX, cache: 0, pending: 0, started: false, out: Vec::new() }
     }
 
+    /// Bytes produced so far.
+    pub fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
     fn shift(&mut self) {
         if self.low < 0xFF00_0000 || self.low > 0xFFFF_FFFF {
             let carry = (self.low >> 32) as u8;

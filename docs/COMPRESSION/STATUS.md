@@ -15,7 +15,7 @@ Le module reproduit le chapitre 3 de la thèse (*Compression progressive de mail
 | Comparer avec l'original, avec l'erreur géométrique | ✅ |
 | Mode totalement sans perte (coordonnées et pixels d'origine) | ✅ |
 | Exporter le fichier compressé ou le niveau affiché en OBJ | ✅ |
-| Ouvrir un fichier par son adresse, avec un vrai streaming réseau (cible : Azure) | ✅ (HTTP avec CORS ; pas encore de reprise après une coupure) |
+| Ouvrir un fichier par son adresse, avec un vrai streaming réseau (cible : Azure) | ✅ (HTTP avec CORS ; reprise automatique après une coupure, si le serveur annonce la taille du fichier) |
 
 ## Résultats mesurés
 
@@ -28,6 +28,20 @@ Réglages par défaut (12 bits). Temps mesurés dans une machine virtuelle, sur 
 | Wall-E, sans perte | 9 741 | 10,58 Mo | 4,27 Mo | 21 s dans le navigateur (pendant d'autres tests) |
 
 Le Dragon a 401 236 sommets codés : ceux qui tombent au même endroit après quantification sont fusionnés. La thèse donne 23,65 bits par sommet pour ce modèle (chapitre 4). La comparaison reste indicative, car le modèle et son prétraitement peuvent différer.
+
+## Très gros maillages
+
+Mesures dans le navigateur, avec d'autres tests en parallèle. Le temps est proportionnel au nombre de sommets.
+
+| Modèle | Sommets | OBJ | Compressé | Compression | Décodage |
+|---|---|---|---|---|---|
+| Planète (exemple de l'application) | 1 998 002 | 158 Mo | 3,62 Mo | 2 min 17 s | 20 s |
+| Grille bruitée | 4 494 400 | 364 Mo | 7,23 Mo | 5 min 49 s | 1 min 7 s |
+| Grille plus grande | 6 980 000 | 567 Mo | Échec, avec un message clair | | |
+
+- Le fichier OBJ est lu par morceaux, sans jamais tenir entier en mémoire.
+- Au-delà d'un million de sommets, l'original est affiché sous forme d'aperçu allégé. Le fichier compressé contient bien tout le maillage. L'erreur géométrique n'est alors pas mesurée.
+- La compression demande environ 0,7 Ko par sommet, et un navigateur donne au plus 4 Go au codec : la limite est vers 5 millions de sommets. Au-delà, il faut l'outil natif, ou découper le maillage en blocs (piste pour une V2).
 
 ## Qualité à très bas débit
 
@@ -84,6 +98,6 @@ cargo run --release --example plyc -- compress modele.obj modele.plyc
 cargo run --release --example plyc -- rate modele.obj
 ```
 
-`code/app/web/e2e/compression.mjs` pilote l'application dans un navigateur, avec un serveur lent, un fichier coupé et une adresse absente.
+`code/app/web/e2e/compression.mjs` pilote l'application dans un navigateur, avec un serveur lent, des connexions coupées, un fichier incomplet, une adresse absente et un manque de mémoire simulé.
 
 Dans l'application, le mode « Batch Test » compresse, relit et compare tous les maillages de `test-assets/compression`.

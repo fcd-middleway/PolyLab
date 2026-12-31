@@ -23,13 +23,16 @@ import { CompressionPipelineBanner } from '../components/CompressionPipelineBann
 import type { BatchTestResult } from '../components/CompressionPipelineBanner';
 import { CompressionPlayer } from '../components/CompressionPlayer';
 import { CompressionStageParameters } from '../components/CompressionStageParameters';
-import { Cancelled, CompressionClient } from '../utils/compressionClient';
+import { Cancelled, CompressionClient, OutOfMemory } from '../utils/compressionClient';
 import type { CompressionReport, LoadedSource, StreamState } from '../utils/compressionTypes';
 import { deleteFile, listFiles, readFile, saveFile } from '../utils/compressedLibrary';
 import { EXAMPLES } from '../utils/exampleMeshes';
 import { ViewerModel } from '../utils/viewerModel';
 import { escapeHtml, formatBytes, formatDuration } from '../utils/format';
 import { meshLogger } from '../utils/logger';
+
+/** Compression takes about 700 bytes per vertex, and WASM stops at 4 GB. */
+const BROWSER_VERTICES = 5_500_000;
 
 /** Repository meshes used by the batch test, loaded on demand. */
 const TEST_ASSETS = import.meta.glob('../../../../../test-assets/compression/**/*.obj', { query: '?raw', import: 'default' }) as Record<string, () => Promise<string>>;
@@ -38,7 +41,7 @@ const ORIGINAL_ID = 'compression-original';
 const DECODED_ID = 'compression-decoded';
 const FRAME_MS = 40;
 
-type Source = { name: string; bytes: number; loadMs: number } & Pick<LoadedSource, 'info' | 'missing' | 'size'>;
+type Source = { name: string; bytes: number; loadMs: number } & Pick<LoadedSource, 'info' | 'missing' | 'size' | 'preview'>;
 type ViewMode = 'result' | 'original' | 'compare';
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -164,7 +167,10 @@ export class CompressionProject extends BaseProject {
 
         this.banner = new CompressionPipelineBanner();
         this.banner.element.appendChild(this.player.element);
-        this.banner.onStageSelect((stageId) => this.parameters?.showStage(stageId));
+        this.banner.onStageSelect((stageId) => {
+            this.parameters?.showStage(stageId);
+            this.showProperties();
+        });
         this.banner.onExecute(() => {
             const stageId = this.banner?.getSelectedStageId();
             if (stageId) void this.executeStage(stageId);
@@ -206,8 +212,15 @@ export class CompressionProject extends BaseProject {
         const container = document.getElementById('terrain-banner-container');
         if (container && this.banner) container.replaceChildren(this.banner.element);
 
+        this.showProperties();
+    }
+
+    /** Puts the settings and measures of this module in the right panel, and opens it. */
+    private showProperties(): void {
         const panel = this.detailsPanel?.element.querySelector('.panel-content');
-        if (panel && this.parameters) panel.replaceChildren(this.parameters.element, this.statsElement);
+        if (!panel || !this.parameters || !this.banner?.element.isConnected) return;
+        if (this.parameters.element.parentElement !== panel) panel.replaceChildren(this.parameters.element, this.statsElement);
+        if (this.detailsPanel!.isCollapsedState()) this.detailsPanel!.toggle();
     }
 
     onDeactivate(): void {
@@ -241,18 +254,20 @@ export class CompressionProject extends BaseProject {
                 this.setStatus(`Loading ${obj.name}...`);
                 const images = ending('.png', '.jpg', '.jpeg', '.webp', '.bmp');
                 const loaded = await this.client!.load({
-                    obj: await obj.text(),
+                    obj,
                     mtls: await Promise.all(ending('.mtl').map((f) => f.text())),
                     images: images.map((f) => ({ name: f.name, blob: f }))
-                });
-                const { parts, textures, textureBytes, info, missing, size } = loaded;
-                this.source = { name: obj.name, bytes: obj.size + textureBytes, info, missing, size, loadMs: performance.now() - start };
+                }, (stage, fraction) => this.setStatus(stage === 'read' ? `📂 Reading ${obj.name}... ${Math.round(fraction * 100)}%` : `🔍 Analysing ${obj.name}...`));
+                const { parts, textures, textureBytes, info, missing, size, preview } = loaded;
+                this.source = { name: obj.name, bytes: obj.size + textureBytes, info, missing, size, preview, loadMs: performance.now() - start };
                 textures.forEach((t) => this.original!.setTexture(t));
                 this.original!.setParts(parts);
-                this.addToScene(ORIGINAL_ID, `Original: ${obj.name}`, info.vertices, countTriangles(parts));
+                this.addToScene(ORIGINAL_ID, `${preview ? 'Preview' : 'Original'}: ${obj.name}`, info.vertices, countTriangles(parts));
                 this.setStatus(missing.length
                     ? `⚠️ Loaded ${obj.name} without ${missing.join(', ')}: select the images together with the OBJ`
-                    : `✅ Loaded ${obj.name}`);
+                    : info.vertices > BROWSER_VERTICES
+                        ? `⚠️ Loaded ${obj.name}, but compressing more than about 5 million vertices needs more memory than a browser gives`
+                        : `✅ Loaded ${obj.name}`);
             }
             if (compressed) await this.openCompressed(compressed.name, new Uint8Array(await compressed.arrayBuffer()));
             this.applyViewMode();
@@ -402,6 +417,11 @@ export class CompressionProject extends BaseProject {
                 this.banner?.updateStageStatus(stageId, 'pending');
                 return false;
             }
+            if (error instanceof OutOfMemory) {
+                this.clearModels();
+                this.client!.terminate();
+                this.client = new CompressionClient();
+            }
             meshLogger.error(`Stage failed: ${stageId}`, { error: messageOf(error) });
             this.banner?.updateStageStatus(stageId, 'failed');
             this.setStatus(`❌ ${messageOf(error)}`);
@@ -464,7 +484,7 @@ export class CompressionProject extends BaseProject {
         const source = this.requireSource();
         const start = performance.now();
         const labels: Record<string, string> = {
-            preprocess: 'Preparing', simplify: 'Simplifying and coding', texture: 'Coding textures', encode: 'Coding the mesh', multiplex: 'Interleaving mesh and texture'
+            read: 'Reading the mesh again', analyse: 'Analysing', preprocess: 'Preparing', simplify: 'Simplifying and coding', texture: 'Coding textures', encode: 'Coding the mesh', multiplex: 'Interleaving mesh and texture'
         };
         this.setStatus('🗜️ Compressing...');
         const { bytes, ...report } = await this.client!.compress(this.parameters!.compressOptions, (stage, fraction) => {
@@ -476,6 +496,7 @@ export class CompressionProject extends BaseProject {
         // A full or blocked storage must not lose the result.
         await saveFile(name, bytes).then(() => this.refreshLibrary())
             .catch((error) => meshLogger.warn('The compressed file was not stored', { error: messageOf(error) }));
+        this.setStatus('📡 Decoding the result...');
         await this.openCompressed(name, bytes);
         this.report = { ...report, ms };
         this.show(await this.client!.seek(Infinity));
@@ -542,7 +563,7 @@ export class CompressionProject extends BaseProject {
             if (this.file !== file) return;
             if (state.finished && this.receiving !== null) this.receiving += (performance.now() - now) / 1000;
             this.show(state);
-            slice = Math.max(100, Math.min(600, 1.5 * (performance.now() - now - (state.decodeMs - decoded))));
+            slice = Math.max(100, Math.min(4000, 1.5 * (performance.now() - now - (state.decodeMs - decoded))));
             if (state.finished) {
                 const time = this.receiving === null ? '' : ` in ${formatDuration(this.receiving * 1000)}`;
                 this.setStatus(`✅ Received and displayed${time}, of which ${formatDuration(state.decodeMs)} to decode`);
@@ -747,6 +768,7 @@ export class CompressionProject extends BaseProject {
             const { info, bytes, missing } = this.source;
             add('Original', [
                 ['Vertices', n(info.vertices)],
+                ...(this.source.preview ? [['Display', 'Lighter preview'] as [string, string]] : []),
                 ['Faces', n(info.faces)],
                 ['Triangles / quads / other', `${n(info.triangles)} / ${n(info.quads)} / ${n(info.polygons)}`],
                 ['Parts', n(info.components)],
@@ -829,7 +851,7 @@ export class CompressionProject extends BaseProject {
                 this.setStatus(`🧪 ${meshName}`);
                 let failedStage = 'load';
                 try {
-                    const { info } = await client.load({ obj: await read(), mtls: [], images: [] });
+                    const { info } = await client.load({ obj: new Blob([await read()]), mtls: [], images: [] });
                     failedStage = 'compress';
                     const report = await client.compress(this.parameters!.compressOptions);
                     failedStage = 'stream';

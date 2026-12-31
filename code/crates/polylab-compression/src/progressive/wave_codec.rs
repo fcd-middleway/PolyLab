@@ -11,7 +11,7 @@
 //! 2. for each splitting vertex, in that order: geometry, connectivity, then texture.
 
 use super::mesh::*;
-use super::simplify::{Contraction, FaceRecord, Side};
+use super::simplify::{Contraction, FaceRecord, Side, Wave};
 use crate::entropy::binary::{Coder, IntModel, Prob};
 use smallvec::SmallVec;
 
@@ -70,17 +70,28 @@ pub struct Truth<'a> {
     pub vert_to_source: Vec<u32>,
     pub vert_from_source: Vec<u32>,
     pub face_to_source: Vec<u32>,
+    pub wave: Option<&'a Wave>,
     /// Record of each source vertex in the current wave.
-    pub wave: &'a [Contraction],
     pub record_of: Vec<u32>,
 }
 
 pub const NONE: u32 = u32::MAX;
 
 impl<'a> Truth<'a> {
-    fn record(&self, v: u32) -> Option<&'a Contraction> {
+    fn splits(&self, v: u32) -> bool {
+        self.record_of[self.vert_to_source[v as usize] as usize] != NONE
+    }
+    fn record(&self, v: u32) -> Option<Contraction> {
         let r = self.record_of[self.vert_to_source[v as usize] as usize];
-        (r != NONE).then(|| &self.wave[r as usize])
+        self.wave.filter(|_| r != NONE).map(|w| w.get(r as usize))
+    }
+    /// Sets the records that the next calls use.
+    pub fn start(&mut self, wave: &'a Wave) {
+        if let Some(w) = self.wave {
+            w.index.iter().for_each(|r| self.record_of[r.0 as usize] = NONE);
+        }
+        wave.index.iter().enumerate().for_each(|(i, r)| self.record_of[r.0 as usize] = i as u32);
+        self.wave = Some(wave);
     }
 }
 
@@ -148,10 +159,10 @@ pub fn code_tree<C: Coder>(c: &mut C, m: &CodecMesh, model: &mut Model, seeds: u
                 }
             }
             let split = !implicit && {
-                let t = truth.as_ref().is_some_and(|t| t.record(v).is_some());
+                let t = truth.as_ref().is_some_and(|t| t.splits(v));
                 c.bit(&mut model.split[vert.nbrs.len().min(15) * 4 + known.min(3)], t)
             };
-            debug_assert!(!(implicit && truth.as_ref().is_some_and(|t| t.record(v).is_some())));
+            debug_assert!(!(implicit && truth.as_ref().is_some_and(|t| t.splits(v))));
             s.state[v as usize] = 1 + split as u8;
             if split {
                 s.splits.push(v);
@@ -355,6 +366,7 @@ pub fn code_split<C: Coder>(
     truth: Option<&mut Truth>,
 ) -> Result<(), String> {
     let rec = truth.as_ref().map(|t| t.record(s).unwrap());
+    let rec = rec.as_ref();
     let mid = m.verts[s as usize].pos;
 
     // --- Geometry: one vector, s0 - s1, in the local frame. ---

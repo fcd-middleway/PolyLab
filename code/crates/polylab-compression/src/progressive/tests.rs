@@ -27,7 +27,7 @@ pub fn check_lossless(name: &str, input: &PolyMesh, merge: bool, link: bool, kin
         vert_to_source: vec![],
         vert_from_source: vec![NONE; m.verts.len()],
         face_to_source: vec![],
-        wave: &[],
+        wave: None,
         record_of: vec![NONE; m.verts.len()],
     };
     for (i, v) in m.verts.iter().enumerate().filter(|(_, v)| v.alive) {
@@ -49,11 +49,7 @@ pub fn check_lossless(name: &str, input: &PolyMesh, merge: bool, link: bool, kin
     let (mut es, mut ds) = (WaveScratch::default(), WaveScratch::default());
     let mut bits = 0;
     for wave in waves.iter().rev() {
-        t.record_of.fill(NONE);
-        for (i, r) in wave.iter().enumerate() {
-            t.record_of[r.s0 as usize] = i as u32;
-        }
-        t.wave = wave;
+        t.start(wave);
         let mut e = BinaryEncoder::new();
         let n = code_wave(&mut e, &mut base, &mut em, shape, seeds, Some(&mut t), &mut es).unwrap();
         assert_eq!(n, wave.len(), "{name}");

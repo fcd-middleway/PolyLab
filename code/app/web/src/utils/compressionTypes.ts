@@ -13,7 +13,7 @@ export interface MeshPart {
 }
 
 export interface SourceFiles {
-    obj: string;
+    obj: Blob;
     mtls: string[];
     images: { name: string; blob: Blob }[];
 }
@@ -48,6 +48,8 @@ export interface LoadedSource {
     /** Images named by the MTL file but not provided. */
     missing: string[];
     textureBytes: number;
+    /** The original is too large to be shown in full: `parts` is a lighter version. */
+    preview: boolean;
     size: [number, number, number];
 }
 

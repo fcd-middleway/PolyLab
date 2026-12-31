@@ -3,6 +3,8 @@
 use super::exact::Exact;
 use super::mesh::*;
 use glam::{Vec2, Vec3};
+use polylab_core::poly_mesh::{PolyMesh, NO_UV};
+use std::collections::HashMap;
 
 /// Indexed triangles. A vertex on a texture seam appears once per texture value.
 #[derive(Clone, Debug, Default)]
@@ -138,6 +140,63 @@ impl RenderMesh {
         r
     }
 
+    /// A lighter version of a large mesh, for display: vertices in the same cell of a grid
+    /// become one. `cells` is the number of cells along the largest side.
+    pub fn preview(m: &PolyMesh, cells: u32) -> Self {
+        let all = || m.positions.iter().map(|p| Vec3::from_array(*p));
+        let lo = all().fold(Vec3::INFINITY, Vec3::min);
+        let size = all().fold(0f32, |s, p| s.max((p - lo).max_element())).max(f32::MIN_POSITIVE);
+        let mut cell_of: HashMap<[u32; 3], u32> = HashMap::new();
+        let mut sums: Vec<(Vec3, f32)> = vec![];
+        let place: Vec<u32> = all().map(|p| {
+            let key = ((p - lo) / size * cells as f32).to_array().map(|v| v as u32);
+            let id = *cell_of.entry(key).or_insert(sums.len() as u32);
+            if id as usize == sums.len() {
+                sums.push((Vec3::ZERO, 0.0));
+            }
+            let s = &mut sums[id as usize];
+            // From the corner, to keep precision.
+            s.0 += p - lo;
+            s.1 += 1.0;
+            id
+        }).collect();
+        drop(cell_of);
+        let points: Vec<Vec3> = sums.into_iter().map(|(s, n)| s / n).collect();
+        let mut normals = vec![Vec3::ZERO; points.len()];
+        let mut uvs = vec![[0f32; 2]; points.len()];
+        let mut by_material: Vec<Vec<u32>> = vec![Vec::new(); m.materials.len().max(1)];
+        for f in 0..m.num_faces() {
+            let c = m.face(f);
+            for i in c.start + 1..c.end - 1 {
+                let t = [c.start, i, i + 1];
+                let [a, b, d] = t.map(|k| place[m.corner_vertices[k] as usize]);
+                if a == b || b == d || a == d {
+                    continue;
+                }
+                let n = (points[b as usize] - points[a as usize]).cross(points[d as usize] - points[a as usize]);
+                for (k, v) in t.into_iter().zip([a, b, d]) {
+                    normals[v as usize] += n;
+                    if m.corner_uvs[k] != NO_UV {
+                        let uv = m.uvs[m.corner_uvs[k] as usize];
+                        uvs[v as usize] = [uv[0], 1.0 - uv[1]];
+                    }
+                }
+                by_material[m.face_materials[f] as usize].extend([a, b, d]);
+            }
+        }
+        let mut r = RenderMesh {
+            positions: points.iter().flat_map(|p| (*p + lo).to_array()).collect(),
+            normals: normals.iter().flat_map(|n| n.try_normalize().unwrap_or(Vec3::Y).to_array()).collect(),
+            uvs: uvs.into_iter().flatten().collect(),
+            ..Default::default()
+        };
+        for (mat, idx) in by_material.into_iter().enumerate().filter(|(_, i)| !i.is_empty()) {
+            r.groups.push((mat as u16, r.indices.len() as u32, idx.len() as u32));
+            r.indices.extend(idx);
+        }
+        r
+    }
+
     /// What has no face, made visible: a small octahedron for each isolated vertex and a thin
     /// prism for each edge without face. A base mesh is often made only of these.
     /// `thickness` is relative to the diagonal of `frame`, a box in model units.
@@ -194,6 +253,17 @@ impl RenderMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_keeps_the_shape() {
+        let m = crate::progressive::tests::grid(60, 1);
+        let r = RenderMesh::preview(&m, 20);
+        assert!(r.positions.len() < m.positions.len() * 3 / 4 && !r.indices.is_empty());
+        assert!(r.indices.iter().all(|&i| (i as usize) < r.positions.len() / 3));
+        let (c, q, _) = CodecMesh::build(&m, 12, 12, true, false).unwrap();
+        let e = crate::progressive::error::geometric_error(&RenderMesh::new(&c, &q), &r).unwrap();
+        assert!(e.max < 0.06, "{e:?}");
+    }
 
     #[test]
     fn skeleton_shows_only_what_has_no_face() {

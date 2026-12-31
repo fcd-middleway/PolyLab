@@ -292,14 +292,13 @@ pub fn compress(
         return Err("Too many textures (255 at most)".into());
     }
     progress("preprocess", 0.0);
-    let input = &along_space(input);
     let merge = match (opt.merge_vertices, opt.lossless) {
         (false, _) => Merge::Never,
         (true, false) => Merge::SamePlace,
         (true, true) => Merge::SameValue,
     };
     let Prepared { mesh: mut m, quantizer: q, report: pre, original, links } =
-        CodecMesh::prepare(input, opt.position_bits, opt.uv_bits, merge, opt.link_components)?;
+        CodecMesh::prepare(&along_space(input), opt.position_bits, opt.uv_bits, merge, opt.link_components, opt.lossless)?;
     let (nv, nf, ne) = (m.num_verts, m.num_faces, m.num_edges - links.len());
     let extent: [u32; 3] = std::array::from_fn(|k| m.verts.iter().map(|v| v.pos[k]).max().unwrap_or(0) as u32);
     let has_uv = input.has_uvs();
@@ -319,7 +318,7 @@ pub fn compress(
         vert_to_source: Vec::with_capacity(nv),
         vert_from_source: vec![NONE; m.verts.len()],
         face_to_source: Vec::with_capacity(nf),
-        wave: &[],
+        wave: None,
         record_of: vec![NONE; m.verts.len()],
     };
     let alive = || m.verts.iter().enumerate().filter(|(_, v)| v.alive);
@@ -346,21 +345,18 @@ pub fn compress(
     let mut replica = read_base(&mut Reader(&header_mesh.0), shape.num_materials)?;
 
     progress("encode", 0.0);
+    // Growing these lists would need twice their size for a moment.
+    replica.verts.reserve_exact(nv - replica.verts.len());
+    replica.faces.reserve_exact(nf - replica.faces.len());
     let seeds = replica.num_verts;
     let mut model = Model::default();
     let mut scratch = WaveScratch::default();
     let mut mesh_packets = Vec::with_capacity(waves.len());
     for (k, wave) in waves.iter().rev().enumerate() {
-        for (i, r) in wave.iter().enumerate() {
-            truth.record_of[r.s0 as usize] = i as u32;
-        }
-        truth.wave = wave;
+        truth.start(wave);
         let mut e = BinaryEncoder::new();
         let n = code_wave(&mut e, &mut replica, &mut model, shape, seeds, Some(&mut truth), &mut scratch)?;
         debug_assert_eq!(n, wave.len());
-        for r in wave {
-            truth.record_of[r.s0 as usize] = NONE;
-        }
         mesh_packets.push(e.finish());
         progress("encode", (k + 1) as f32 / waves.len() as f32);
     }
@@ -370,7 +366,9 @@ pub fn compress(
         code_final(&mut e, &mut replica, &q, has_uv, opt.lossless, Some((&truth, &original, &links)))?;
         mesh_packets.push(e.finish());
     }
-    drop((original, links));
+    drop((original, links, truth));
+    let num_waves = waves.len();
+    drop((waves, m));
 
     let mut infos = Vec::new();
     let mut tex_packets: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -425,12 +423,11 @@ pub fn compress(
         vertices: nv,
         faces: nf,
         edges: ne,
-        waves: waves.len(),
+        waves: num_waves,
         packets: mesh_packets.len() + tex_order.len(),
         preprocess: pre,
         ..Default::default()
     };
-    drop(waves);
 
     let tex_cost: Vec<usize> = tex_order.iter().map(|&(t, k)| tex_packets[t][k].len()).collect();
     let final_packet = if opt.lossless || opt.link_components { mesh_packets.pop() } else { None };

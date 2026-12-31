@@ -165,6 +165,111 @@ impl CodecMesh {
     }
 }
 
+/// The contractions of a wave, written compactly: large meshes have millions of them, and they
+/// are all needed until the end of the simplification.
+#[derive(Clone, Debug, Default)]
+pub struct Wave {
+    /// Merged vertex of each contraction, and where its record starts in `bytes`.
+    pub index: Vec<(u32, u32)>,
+    bytes: Vec<u8>,
+}
+
+impl Wave {
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn put(&mut self, mut v: u32) {
+        while v >= 128 {
+            self.bytes.push(v as u8 | 128);
+            v >>= 7;
+        }
+        self.bytes.push(v as u8);
+    }
+    fn put_signed(&mut self, v: i32) {
+        self.put(((v << 1) ^ (v >> 31)) as u32);
+    }
+
+    pub fn push(&mut self, c: &Contraction) {
+        self.index.push((c.s0, u32::try_from(self.bytes.len()).expect("a wave holds less than 4 GB")));
+        // Numbers are close to each other when neighbours are.
+        self.put_signed(c.s1.wrapping_sub(c.s0) as i32);
+        for k in 0..3 {
+            self.put_signed(c.pos[0][k]);
+            self.put_signed(c.pos[1][k].wrapping_sub(c.pos[0][k]));
+        }
+        self.put(c.links.len() as u32);
+        for &(v, code) in &c.links {
+            self.put_signed(v.wrapping_sub(c.s0) as i32);
+            self.bytes.push(code);
+        }
+        self.put(c.faces.len() as u32);
+        let mut last = (0, [[0; 2]; 2]);
+        for r in &c.faces {
+            self.put_signed(r.face.wrapping_sub(last.0) as i32);
+            let same = r.uv == last.1;
+            self.bytes.push(r.side as u8 | (same as u8) << 2);
+            if !same {
+                r.uv.iter().flatten().for_each(|&t| self.put_signed(t));
+            }
+            last = (r.face, r.uv);
+        }
+        self.put(c.removed.len() as u32);
+        c.removed.iter().for_each(|&f| self.put_signed(f.wrapping_sub(last.0) as i32));
+        self.put(c.uv_pairs.len() as u32);
+        c.uv_pairs.iter().flat_map(|p| [p.0, p.1]).flatten().for_each(|t| self.put_signed(t));
+    }
+
+    pub fn get(&self, i: usize) -> Contraction {
+        let (s0, start) = self.index[i];
+        let mut b = &self.bytes[start as usize..];
+        fn byte(b: &mut &[u8]) -> u8 {
+            let v = b[0];
+            *b = &b[1..];
+            v
+        }
+        fn get(b: &mut &[u8]) -> u32 {
+            let (mut v, mut shift) = (0, 0);
+            loop {
+                let x = byte(b);
+                v |= ((x & 127) as u32) << shift;
+                if x < 128 {
+                    return v;
+                }
+                shift += 7;
+            }
+        }
+        fn signed(b: &mut &[u8]) -> i32 {
+            let v = get(b);
+            (v >> 1) as i32 ^ -((v & 1) as i32)
+        }
+        let near = |from: u32, d: i32| from.wrapping_add(d as u32);
+        let s1 = near(s0, signed(&mut b));
+        let mut pos = [[0; 3]; 2];
+        for k in 0..3 {
+            pos[0][k] = signed(&mut b);
+            pos[1][k] = pos[0][k].wrapping_add(signed(&mut b));
+        }
+        let links = (0..get(&mut b)).map(|_| (near(s0, signed(&mut b)), byte(&mut b))).collect();
+        let mut last = (0, [[0; 2]; 2]);
+        let faces = (0..get(&mut b)).map(|_| {
+            let face = near(last.0, signed(&mut b));
+            let flags = byte(&mut b);
+            let uv = if flags & 4 != 0 { last.1 } else { std::array::from_fn(|_| std::array::from_fn(|_| signed(&mut b))) };
+            last = (face, uv);
+            FaceRecord { face, side: [Side::S0, Side::S1, Side::E01, Side::E10][(flags & 3) as usize], uv }
+        }).collect();
+        let removed = (0..get(&mut b)).map(|_| near(last.0, signed(&mut b))).collect();
+        let n = get(&mut b);
+        let mut uv = || -> Uv { std::array::from_fn(|_| signed(&mut b)) };
+        let uv_pairs = (0..n).map(|_| (uv(), uv())).collect();
+        Contraction { s0, s1, pos, links, faces, removed, uv_pairs }
+    }
+}
+
 /// How many contractions a wave performs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaveSize {
@@ -184,7 +289,7 @@ pub fn decimate(
     metric: &Metric,
     size: WaveSize,
     progress: &mut dyn FnMut(f32),
-) -> Vec<Vec<Contraction>> {
+) -> Vec<Wave> {
     let start = m.num_verts.max(1) as f32;
     let mut waves = Vec::new();
     let mut weigher = Weigher::default();
@@ -219,7 +324,7 @@ pub fn decimate(
         queue.clear();
         queue.extend(edges.iter().filter(|e| e.2 <= limit));
         queue.sort_unstable_by(|x, y| x.2.total_cmp(&y.2).then((x.0, x.1).cmp(&(y.0, y.1))));
-        let mut wave = Vec::new();
+        let mut wave = Wave::default();
         for &(a, b, w) in &queue {
             if locked[a as usize] || locked[b as usize] || !m.can_contract(a, b) || (w < metric.last_resort() && m.folds_faces(a, b)) {
                 continue;
@@ -240,11 +345,12 @@ pub fn decimate(
             for l in &c.links {
                 dirty[l.0 as usize] = true;
             }
-            wave.push(c);
+            wave.push(&c);
         }
         if wave.is_empty() {
             break;
         }
+        wave.bytes.shrink_to_fit();
         waves.push(wave);
         // Progress on a log scale, since each wave costs in proportion to what is left.
         progress(1.0 - m.num_verts as f32 / start);

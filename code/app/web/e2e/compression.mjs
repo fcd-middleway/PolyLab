@@ -7,7 +7,18 @@ import { readFile } from 'node:fs/promises';
 
 // A slow storage on another site: 100 KB every 50 ms, and a file cut in the middle.
 const dragon = await readFile(new URL('../../../../test-assets/examples/dragon-437k.plyc', import.meta.url));
+const cuts = {};
 const storage = createServer(async (request, response) => {
+    // Connections that break every 300 KB, on servers that can resume and on others.
+    const broken = request.url.match(/broken|unranged/)?.[0];
+    if (broken) {
+        const from = broken === 'broken' ? Number(request.headers.range?.match(/bytes=(\d+)-/)?.[1] ?? 0) : 0;
+        cuts[broken] = (cuts[broken] ?? 0) + 1;
+        const end = Math.min(dragon.length, broken === 'broken' ? from + 300000 : 300000 * cuts[broken]);
+        response.writeHead(from ? 206 : 200, { 'Access-Control-Allow-Origin': '*', 'Content-Length': dragon.length - from });
+        response.write(dragon.subarray(from, end), () => (end < dragon.length ? setTimeout(() => response.destroy(), 100) : response.end()));
+        return;
+    }
     const known = /slow|cut|untold/.test(request.url);
     const headers = { 'Access-Control-Allow-Origin': '*' };
     const data = request.url.includes('cut') ? dragon.subarray(0, 300000) : dragon;
@@ -29,6 +40,15 @@ const browser = await chromium.launch({
 });
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
 page.setDefaultTimeout(20000);
+// Makes one compression run out of memory, on request.
+await page.addInitScript(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (message, ...rest) {
+        if (!window.failNext || message?.call !== 'compress') return post.call(this, message, ...rest);
+        window.failNext = false;
+        this.onmessage({ data: { id: message.id, crashed: true, error: 'unreachable' } });
+    };
+});
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => { if (m.type() === 'error' && m.text().trim()) errors.push(m.text()+' '+m.location().url); });
@@ -110,6 +130,11 @@ try {
     await status('Loaded Dragon, 23k');
     check('the choice stays visible', await page.$eval('#example-select', (e) => e.value) === 'dragon');
 
+    // The right panel comes back with any stage.
+    await page.click('.details-panel .panel-collapse-btn');
+    await page.click('[data-stage-id="load"]');
+    check('the properties panel opens again', await page.isVisible('.stream-url input') && !(await page.$('.details-panel.collapsed')));
+
     // From another site, as it arrives.
     const open = async (url) => {
         await page.click('[data-stage-id="load"]');
@@ -126,17 +151,22 @@ try {
     check('jumps to the end once it has arrived', true, await text('#player-info'));
     await open(`${remote}/untold.plyc`);
     await status('Received and displayed');
+    for (const file of ['broken', 'unranged']) {
+        await open(`${remote}/${file}.plyc`);
+        await status('Received and displayed');
+        check(`${file}: resumed after a cut`, cuts[file] >= 3 && /860 KB of 860 KB|859 KB of 859 KB/.test(await text('#player-info')), `${cuts[file]} connections`);
+    }
     for (const [file, message] of [['cut', 'incomplete'], ['missing', '404']]) {
         await open(`${remote}/${file}.plyc`);
         await page.waitForFunction((m) => document.querySelector('#status-message').textContent.includes(m), message);
         check(`${file} file: ${message}`, true);
     }
-    errors.splice(0, errors.length, ...errors.filter((e) => !e.includes('404')));
+    errors.splice(0, errors.length, ...errors.filter((e) => !/404|ERR_/.test(e)));
 
     // Every example, from loading to the complete model. A compressed one only streams.
     await page.$eval('#player-rate', (e) => { e.value = 'Infinity'; });
     for (const id of await page.$$eval('#example-select option', (o) => o.map((x) => x.value).filter(Boolean))) {
-        if (id === 'dragon-large') continue;
+        if (id === 'dragon-large' || id === 'planet') continue;
         await page.selectOption('#example-select', id);
         if (id !== 'dragon-stream') {
             await status('Press Run All');
@@ -144,6 +174,18 @@ try {
         }
         await status('Received and displayed');
     }
+
+    // Out of memory: a clear message, and the application still works.
+    await page.selectOption('#example-select', 'jellyfish');
+    await status('Press Run All');
+    await page.evaluate(() => { window.failNext = true; });
+    await page.click('#execute-all-btn');
+    await page.waitForFunction(() => document.querySelector('#status-message').textContent.includes('Not enough memory'));
+    errors.splice(0, errors.length, ...errors.filter((e) => !e.includes('Not enough memory')));
+    await page.selectOption('#example-select', 'foam');
+    await status('Press Run All');
+    await page.click('#execute-all-btn');
+    await status('Received and displayed');
 
     await page.click('#mode-batch');
     await page.click('#batch-test-btn');

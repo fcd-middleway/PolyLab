@@ -60,94 +60,9 @@ impl PolyMesh {
 
     /// Parses a Wavefront OBJ file, keeping polygons, UVs, materials and lines.
     pub fn from_obj(content: &str) -> Result<PolyMesh, String> {
-        let mut m = PolyMesh::new();
-        let mut material_ids: HashMap<String, u16> = HashMap::new();
-        let mut current = 0u16;
-        let (mut fv, mut fu): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-
-        for (i, raw) in content.lines().enumerate() {
-            let line = raw.trim();
-            let (key, rest) = match line.split_once(char::is_whitespace) {
-                Some((k, r)) => (k, r.trim()),
-                None => continue,
-            };
-            let err = |what: &str| format!("Line {}: {} ('{}')", i + 1, what, line);
-            match key {
-                "v" => {
-                    let mut it = rest.split_ascii_whitespace();
-                    let mut p = [0f32; 3];
-                    for c in &mut p {
-                        *c = it.next().and_then(|s| s.parse().ok()).filter(|v: &f32| v.is_finite())
-                            .ok_or_else(|| err("invalid vertex"))?;
-                    }
-                    m.positions.push(p);
-                }
-                "vt" => {
-                    let mut it = rest.split_ascii_whitespace();
-                    let u: f32 = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| err("invalid texture coordinate"))?;
-                    let v: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                    if !u.is_finite() || !v.is_finite() {
-                        return Err(err("invalid texture coordinate"));
-                    }
-                    m.uvs.push([u, v]);
-                }
-                "f" => {
-                    fv.clear();
-                    fu.clear();
-                    for tok in rest.split_ascii_whitespace() {
-                        if tok.starts_with('#') {
-                            break;
-                        }
-                        let mut parts = tok.split('/');
-                        fv.push(resolve(parts.next(), m.positions.len()).ok_or_else(|| err("invalid vertex index"))?);
-                        match parts.next() {
-                            Some(t) if !t.is_empty() => {
-                                fu.push(resolve(Some(t), m.uvs.len()).ok_or_else(|| err("invalid texture index"))?)
-                            }
-                            _ => {}
-                        }
-                    }
-                    if fv.len() < 3 {
-                        return Err(err("a face needs at least 3 vertices"));
-                    }
-                    m.push_face(&fv, &fu, current);
-                }
-                "l" => {
-                    let mut prev = None;
-                    for tok in rest.split_ascii_whitespace() {
-                        let v = resolve(tok.split('/').next(), m.positions.len()).ok_or_else(|| err("invalid vertex index"))?;
-                        if let Some(p) = prev {
-                            m.lines.push([p, v]);
-                        }
-                        prev = Some(v);
-                    }
-                }
-                "usemtl" => {
-                    current = match material_ids.get(rest) {
-                        Some(&id) => id,
-                        None => {
-                            // Faces listed before any `usemtl` keep their own unnamed material.
-                            if m.materials.is_empty() && m.num_faces() > 0 {
-                                m.materials.push(String::new());
-                            }
-                            let id = u16::try_from(m.materials.len()).map_err(|_| err("too many materials"))?;
-                            m.materials.push(rest.to_string());
-                            material_ids.insert(rest.to_string(), id);
-                            id
-                        }
-                    };
-                }
-                "mtllib" => m.material_libs.push(rest.to_string()),
-                _ => {}
-            }
-        }
-        if m.positions.is_empty() {
-            return Err("No geometry found in this OBJ file".into());
-        }
-        if m.materials.is_empty() {
-            m.materials.push(String::new());
-        }
-        Ok(m)
+        let mut reader = ObjReader::default();
+        reader.push(content.as_bytes())?;
+        reader.finish()
     }
 
     /// Writes the mesh back as OBJ.
@@ -190,6 +105,145 @@ impl PolyMesh {
 }
 
 /// OBJ indices are 1-based, or negative to count back from the last element.
+
+/// Reads an OBJ file piece by piece, since the text of a large one may not fit in memory.
+#[derive(Default)]
+pub struct ObjReader {
+    mesh: PolyMesh,
+    material_ids: HashMap<String, u16>,
+    current: u16,
+    line: usize,
+    /// Start of a line whose end has not come yet.
+    rest: Vec<u8>,
+    fv: Vec<u32>,
+    fu: Vec<u32>,
+}
+
+impl ObjReader {
+    pub fn push(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        while let Some(end) = bytes.iter().position(|&b| b == b'\n') {
+            if self.rest.is_empty() {
+                self.read_line(&bytes[..end])?;
+            } else {
+                let mut line = std::mem::take(&mut self.rest);
+                line.extend_from_slice(&bytes[..end]);
+                self.read_line(&line)?;
+                line.clear();
+                self.rest = line;
+            }
+            bytes = &bytes[end + 1..];
+        }
+        self.rest.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Vertices and faces read so far.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.mesh.positions.len(), self.mesh.num_faces())
+    }
+
+    pub fn finish(mut self) -> Result<PolyMesh, String> {
+        let rest = std::mem::take(&mut self.rest);
+        self.read_line(&rest)?;
+        let mut m = self.mesh;
+        if m.positions.is_empty() {
+            return Err("No geometry found in this OBJ file".into());
+        }
+        if m.materials.is_empty() {
+            m.materials.push(String::new());
+        }
+        m.positions.shrink_to_fit();
+        m.uvs.shrink_to_fit();
+        m.face_offsets.shrink_to_fit();
+        m.corner_vertices.shrink_to_fit();
+        m.corner_uvs.shrink_to_fit();
+        m.face_materials.shrink_to_fit();
+        Ok(m)
+    }
+
+    fn read_line(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.line += 1;
+        let n = self.line;
+        // Names may use another encoding.
+        let text = String::from_utf8_lossy(bytes);
+        let line = text.trim();
+        let (key, rest) = match line.split_once(char::is_whitespace) {
+            Some((k, r)) => (k, r.trim()),
+            None => return Ok(()),
+        };
+        let err = |what: &str| format!("Line {}: {} ('{}')", n, what, line);
+        match key {
+            "v" => {
+                let mut it = rest.split_ascii_whitespace();
+                let mut p = [0f32; 3];
+                for c in &mut p {
+                    *c = it.next().and_then(|s| s.parse().ok()).filter(|v: &f32| v.is_finite())
+                        .ok_or_else(|| err("invalid vertex"))?;
+                }
+                self.mesh.positions.push(p);
+            }
+            "vt" => {
+                let mut it = rest.split_ascii_whitespace();
+                let u: f32 = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| err("invalid texture coordinate"))?;
+                let v: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                if !u.is_finite() || !v.is_finite() {
+                    return Err(err("invalid texture coordinate"));
+                }
+                self.mesh.uvs.push([u, v]);
+            }
+            "f" => {
+                self.fv.clear();
+                self.fu.clear();
+                for tok in rest.split_ascii_whitespace() {
+                    if tok.starts_with('#') {
+                        break;
+                    }
+                    let mut parts = tok.split('/');
+                    self.fv.push(resolve(parts.next(), self.mesh.positions.len()).ok_or_else(|| err("invalid vertex index"))?);
+                    match parts.next() {
+                        Some(t) if !t.is_empty() => {
+                            self.fu.push(resolve(Some(t), self.mesh.uvs.len()).ok_or_else(|| err("invalid texture index"))?)
+                        }
+                        _ => {}
+                    }
+                }
+                if self.fv.len() < 3 {
+                    return Err(err("a face needs at least 3 vertices"));
+                }
+                self.mesh.push_face(&self.fv, &self.fu, self.current);
+            }
+            "l" => {
+                let mut prev = None;
+                for tok in rest.split_ascii_whitespace() {
+                    let v = resolve(tok.split('/').next(), self.mesh.positions.len()).ok_or_else(|| err("invalid vertex index"))?;
+                    if let Some(p) = prev {
+                        self.mesh.lines.push([p, v]);
+                    }
+                    prev = Some(v);
+                }
+            }
+            "usemtl" => {
+                self.current = match self.material_ids.get(rest) {
+                    Some(&id) => id,
+                    None => {
+                        // Faces listed before any `usemtl` keep their own unnamed material.
+                        if self.mesh.materials.is_empty() && self.mesh.num_faces() > 0 {
+                            self.mesh.materials.push(String::new());
+                        }
+                        let id = u16::try_from(self.mesh.materials.len()).map_err(|_| err("too many materials"))?;
+                        self.mesh.materials.push(rest.to_string());
+                        self.material_ids.insert(rest.to_string(), id);
+                        id
+                    }
+                };
+            }
+            "mtllib" => self.mesh.material_libs.push(rest.to_string()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn resolve(tok: Option<&str>, len: usize) -> Option<u32> {
     let i: i64 = tok?.parse().ok()?;
     let r = if i > 0 { i - 1 } else if i < 0 { len as i64 + i } else { return None };
@@ -228,6 +282,20 @@ pub fn parse_mtl_diffuse(content: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pieces_give_the_same_mesh_as_the_whole_text() {
+        let text = "mtllib a.mtl\r\nv 0 0 0\nv 1 0 0\nv 1 1 0\nusemtl é\nf 1 2 3\nl 1 3\nf 3 2 1";
+        let whole = PolyMesh::from_obj(text).unwrap();
+        assert_eq!((whole.num_faces(), whole.materials[0].as_str()), (2, "é"));
+        for n in 1..text.len() {
+            let mut r = ObjReader::default();
+            text.as_bytes().chunks(n).for_each(|c| r.push(c).unwrap());
+            assert_eq!(r.finish().unwrap().to_obj(), whole.to_obj());
+        }
+        let mut r = ObjReader::default();
+        assert!(r.push(b"v 0 0 0\nv 0 x 0\n").unwrap_err().starts_with("Line 2"));
+    }
 
     #[test]
     fn keeps_polygons_uvs_lines_and_negative_indices() {

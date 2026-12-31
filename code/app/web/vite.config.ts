@@ -8,6 +8,8 @@ export default defineConfig({
         topLevelAwait()
     ],
     build: {
+        // Small files stay files: some hosts block reading `data:` addresses
+        assetsInlineLimit: 0,
         rollupOptions: {
             output: {
                 // No spaces in the addresses of assets: some hosts refuse them

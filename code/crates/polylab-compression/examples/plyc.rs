@@ -9,8 +9,18 @@
 //! plyc quality in.plyc         MS-SSIM after 5, 10, 20, 40, 80, 160 and 320 KB
 //! ```
 use polylab_compression::progressive::*;
-use polylab_core::poly_mesh::{parse_mtl_diffuse, PolyMesh};
-use std::{path::Path, time::Instant};
+use polylab_core::poly_mesh::{parse_mtl_diffuse, ObjReader, PolyMesh};
+use std::{io::Read, path::Path, time::Instant};
+
+fn read_obj(path: &Path) -> PolyMesh {
+    let (mut file, mut reader, mut piece) = (std::fs::File::open(path).unwrap(), ObjReader::default(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut piece).unwrap() {
+            0 => return reader.finish().unwrap(),
+            n => reader.push(&piece[..n]).unwrap(),
+        }
+    }
+}
 
 fn load_textures(obj: &Path, m: &PolyMesh) -> Vec<InputTexture> {
     let dir = obj.parent().unwrap();
@@ -37,7 +47,7 @@ fn main() {
     match a.first().map(|s| s.as_str()) {
         Some("compress") => {
             let path = Path::new(&a[1]);
-            let m = PolyMesh::from_obj(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let m = read_obj(path);
             let tex = load_textures(path, &m);
             let mut o = Options::default();
             if let Some(b) = opt("--bits") { o.position_bits = b.parse().unwrap() }
@@ -81,7 +91,7 @@ fn main() {
             }
         }
         Some("rate") => {
-            let m = PolyMesh::from_obj(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+            let m = read_obj(Path::new(&a[1]));
             let mut o = Options::default();
             if let Some(k) = opt("--metric") { o.metric = MetricKind::from_name(k).unwrap() }
             if let Some(k) = opt("--wave") { o.wave = WaveSize::Dynamic(k.parse().unwrap()) }

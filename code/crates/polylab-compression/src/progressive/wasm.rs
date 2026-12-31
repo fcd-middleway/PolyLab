@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::progressive::{mesh::CodecMesh, topology::{analyse, Component}};
-use polylab_core::poly_mesh::{parse_mtl_diffuse, PolyMesh};
+use polylab_core::poly_mesh::{parse_mtl_diffuse, ObjReader, PolyMesh};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
@@ -156,13 +156,36 @@ pub struct CompressionSource {
     reference: std::cell::OnceCell<RenderMesh>,
 }
 
+/// Reads an OBJ file piece by piece.
+#[wasm_bindgen]
+pub struct ObjLoader(ObjReader);
+
+#[wasm_bindgen]
+impl ObjLoader {
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> ObjLoader {
+        console_error_panic_hook::set_once();
+        Self(ObjReader::default())
+    }
+    pub fn push(&mut self, bytes: &[u8]) -> Js<()> {
+        self.0.push(bytes).map_err(js_err)
+    }
+    pub fn vertices(&self) -> usize {
+        self.0.counts().0
+    }
+    pub fn finish(self) -> Js<CompressionSource> {
+        Ok(CompressionSource { mesh: self.0.finish().map_err(js_err)?, textures: vec![], result: None, reference: Default::default() })
+    }
+}
+
+/// Beyond this number of vertices, the original is shown as a lighter preview, and the error
+/// of the decoded model is not measured: both would need as much memory as the codec itself.
+const LARGE: usize = 1_000_000;
+const PREVIEW_CELLS: u32 = 512;
+
 #[wasm_bindgen]
 impl CompressionSource {
-    #[wasm_bindgen(constructor)]
-    pub fn new(obj: &str) -> Js<CompressionSource> {
-        console_error_panic_hook::set_once();
-        Ok(Self { mesh: PolyMesh::from_obj(obj).map_err(js_err)?, textures: vec![], result: None, reference: Default::default() })
-    }
 
     /// Topology report, as computed by the preprocessing.
     pub fn info(&self) -> Js<JsValue> {
@@ -219,7 +242,14 @@ impl CompressionSource {
 
     /// The original, for display.
     pub fn buffers(&self) -> Js<MeshBuffers> {
+        if self.is_large() {
+            return Ok(MeshBuffers(RenderMesh::preview(&self.mesh, PREVIEW_CELLS)));
+        }
         self.reference().map(|r| MeshBuffers(r.clone()))
+    }
+
+    pub fn is_large(&self) -> bool {
+        self.mesh.positions.len() > LARGE
     }
 
     fn reference(&self) -> Js<&RenderMesh> {
@@ -275,6 +305,9 @@ impl CompressionSource {
     /// Geometric error of the decoder's current level: `[rms, max]` as fractions of the
     /// diagonal, or nothing while there is no face to compare.
     pub fn error_of(&self, decoder: &StreamDecoder) -> Js<Vec<f32>> {
+        if self.is_large() {
+            return Ok(vec![]);
+        }
         let Some(m) = decoder.0.render_mesh() else { return Ok(vec![]) };
         Ok(geometric_error(self.reference()?, &m).map_or(vec![], |e| vec![e.rms, e.max]))
     }

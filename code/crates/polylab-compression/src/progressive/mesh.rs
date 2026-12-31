@@ -63,6 +63,32 @@ pub struct CodecMesh {
     pub num_edges: usize,
 }
 
+/// Which vertices become one before coding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Merge {
+    Never,
+    /// Those with the same quantized position, as in the thesis.
+    SamePlace,
+    /// Only those with the same exact position, for lossless files.
+    SameValue,
+}
+
+/// Coordinates before quantization, by vertex and by face.
+#[derive(Clone, Debug, Default)]
+pub struct Original {
+    pub positions: Vec<[f32; 3]>,
+    pub uvs: Vec<SmallVec<[(u32, [f32; 2]); 4]>>,
+}
+
+pub struct Prepared {
+    pub mesh: CodecMesh,
+    pub quantizer: Quantizer,
+    pub report: PreprocessReport,
+    pub original: Original,
+    /// Edges added between components.
+    pub links: Vec<[u32; 2]>,
+}
+
 /// What preprocessing did to the input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreprocessReport {
@@ -133,12 +159,17 @@ impl CodecMesh {
         self.verts[a as usize].faces.iter().filter(|&&f| self.faces[f as usize].uses_edge(a, b)).count()
     }
 
+    /// Quantizes and cleans a mesh, see [`CodecMesh::prepare`].
+    pub fn build(m: &PolyMesh, qg: u32, qt: u32, merge: bool, link: bool) -> Result<(CodecMesh, Quantizer, PreprocessReport), String> {
+        let p = Self::prepare(m, qg, qt, if merge { Merge::SamePlace } else { Merge::Never }, link)?;
+        Ok((p.mesh, p.quantizer, p.report))
+    }
+
     /// Quantizes and cleans a mesh.
     ///
-    /// * `merge`: vertices that share a quantized position become one, as in the thesis.
-    /// * `link`: components are joined by isolated edges so that they can be simplified
-    ///   together. The added edges stay in the decoded mesh.
-    pub fn build(m: &PolyMesh, qg: u32, qt: u32, merge: bool, link: bool) -> Result<(CodecMesh, Quantizer, PreprocessReport), String> {
+    /// With `link`, components are joined by isolated edges so that they can be simplified
+    /// together (section 3.3.3). The decoder removes these edges at the end.
+    pub fn prepare(m: &PolyMesh, qg: u32, qt: u32, merge: Merge, link: bool) -> Result<Prepared, String> {
         if m.positions.iter().flatten().chain(m.uvs.iter().flatten()).any(|v| !v.is_finite()) {
             return Err("The mesh contains invalid coordinates".into());
         }
@@ -154,68 +185,77 @@ impl CodecMesh {
         let quant = |v: f32, lo: f32, st: f32, bits: u32| (((v - lo) / st).round() as i32).clamp(0, (1 << bits) - 1);
 
         let mut out = CodecMesh::default();
-        let mut by_pos: HashMap<Pos, u32> = HashMap::with_capacity(if merge { m.positions.len() } else { 0 });
+        let mut by_pos: HashMap<[u32; 3], u32> = HashMap::with_capacity(if merge == Merge::Never { 0 } else { m.positions.len() });
+        let mut original = Original::default();
         let mut remap = Vec::with_capacity(m.positions.len());
         for p in &m.positions {
             let qp: Pos = std::array::from_fn(|k| quant(p[k], pos_min[k], q.pos_step, qg));
-            let id = if merge {
-                *by_pos.entry(qp).or_insert_with(|| out.add_vertex(qp))
-            } else {
-                out.add_vertex(qp)
+            // Adding 0 turns -0 into 0.
+            let exact = p.map(|v| v + 0.0);
+            let id = match merge {
+                Merge::Never => out.add_vertex(qp),
+                Merge::SamePlace => *by_pos.entry(qp.map(|v| v as u32)).or_insert_with(|| out.add_vertex(qp)),
+                Merge::SameValue => *by_pos.entry(exact.map(f32::to_bits)).or_insert_with(|| out.add_vertex(qp)),
             };
+            if id as usize == original.positions.len() {
+                original.positions.push(exact);
+            }
             remap.push(id);
         }
         rep.merged_vertices = m.positions.len() - out.verts.len();
         drop(by_pos);
 
-        let mut poly: Vec<Corner> = Vec::new();
+        let mut poly: Vec<(Corner, [f32; 2])> = Vec::new();
         for f in 0..m.num_faces() {
             poly.clear();
             for c in m.face(f) {
-                let uv = match m.corner_uvs[c] {
-                    NO_UV => [0, 0],
-                    u => std::array::from_fn(|k| quant(m.uvs[u as usize][k], uv_min[k], q.uv_step, qt)),
+                let (uv, exact) = match m.corner_uvs[c] {
+                    NO_UV => ([0, 0], uv_min),
+                    u => {
+                        let t = m.uvs[u as usize];
+                        (std::array::from_fn(|k| quant(t[k], uv_min[k], q.uv_step, qt)), t.map(|v| v + 0.0))
+                    }
                 };
                 let v = remap[m.corner_vertices[c] as usize];
-                if poly.last().map_or(true, |l| l.v != v) {
-                    poly.push(Corner { v, uv });
+                if poly.last().map_or(true, |l| l.0.v != v) {
+                    poly.push((Corner { v, uv }, exact));
                 }
             }
-            while poly.len() > 1 && poly[0].v == poly[poly.len() - 1].v {
+            while poly.len() > 1 && poly[0].0.v == poly[poly.len() - 1].0.v {
                 poly.pop();
             }
             if poly.len() < 3 {
                 rep.removed_faces += 1;
                 // The collapsed face still says that its vertices are connected.
                 if poly.len() == 2 {
-                    out.add_edge(poly[0].v, poly[1].v);
+                    out.add_edge(poly[0].0.v, poly[1].0.v);
                 }
                 continue;
             }
             let mat = m.face_materials[f];
-            let repeats = (1..poly.len()).any(|i| poly[..i].iter().any(|c| c.v == poly[i].v));
+            let repeats = (1..poly.len()).any(|i| poly[..i].iter().any(|c| c.0.v == poly[i].0.v));
             if !repeats {
-                out.insert_polygon(&poly, mat);
+                out.insert_polygon(&poly, mat, &mut original);
                 continue;
             }
             // A polygon that visits a vertex twice is cut into simple loops at that vertex.
             rep.split_faces += 1;
-            let mut stack: Vec<Corner> = Vec::new();
+            let mut stack: Vec<(Corner, [f32; 2])> = Vec::new();
             for &c in &poly {
-                if let Some(i) = stack.iter().position(|s| s.v == c.v) {
-                    let lp: Vec<Corner> = stack.drain(i..).collect();
+                if let Some(i) = stack.iter().position(|s| s.0.v == c.0.v) {
+                    let lp: Vec<_> = stack.drain(i..).collect();
                     if lp.len() >= 3 {
-                        out.insert_polygon(&lp, mat);
+                        out.insert_polygon(&lp, mat, &mut original);
                     } else if lp.len() == 2 {
-                        out.add_edge(lp[0].v, lp[1].v);
+                        out.add_edge(lp[0].0.v, lp[1].0.v);
                     }
                 }
                 stack.push(c);
             }
             if stack.len() >= 3 {
-                out.insert_polygon(&stack, mat);
+                out.insert_polygon(&stack, mat, &mut original);
             } else if stack.len() == 2 {
-                out.add_edge(stack[0].v, stack[1].v);
+                out.add_edge(stack[0].0.v, stack[1].0.v);
             }
         }
         for l in &m.lines {
@@ -224,10 +264,6 @@ impl CodecMesh {
 
         let comp = out.components();
         rep.components = comp.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
-        if link && rep.components > 1 {
-            out.link_components(&comp, rep.components);
-            rep.linked_components = rep.components;
-        }
         for a in 0..out.verts.len() as u32 {
             for &b in out.verts[a as usize].nbrs.iter().filter(|&&b| b > a) {
                 match out.edge_face_count(a, b) {
@@ -238,14 +274,20 @@ impl CodecMesh {
                 }
             }
         }
-        Ok((out, q, rep))
+        let mut links = Vec::new();
+        if link && rep.components > 1 {
+            links = out.link_components(&comp, rep.components);
+            rep.linked_components = rep.components;
+        }
+        Ok(Prepared { mesh: out, quantizer: q, report: rep, original, links })
     }
 
-    fn insert_polygon(&mut self, poly: &[Corner], material: u16) {
+    fn insert_polygon(&mut self, poly: &[(Corner, [f32; 2])], material: u16, original: &mut Original) {
         for i in 0..poly.len() {
-            self.add_edge(poly[i].v, poly[(i + 1) % poly.len()].v);
+            self.add_edge(poly[i].0.v, poly[(i + 1) % poly.len()].0.v);
         }
-        self.add_face(poly.iter().copied().collect(), material);
+        self.add_face(poly.iter().map(|c| c.0).collect(), material);
+        original.uvs.push(poly.iter().map(|c| (c.0.v, c.1)).collect());
     }
 
     /// Component number of each vertex, following edges.
@@ -272,9 +314,9 @@ impl CodecMesh {
         comp
     }
 
-    /// Joins each component to the closest already joined one (by barycentre), with an edge
-    /// between the vertices that lie nearest to the other component's barycentre.
-    fn link_components(&mut self, comp: &[u32], n: usize) {
+    /// Joins the components whose barycentres are closest, until everything is connected.
+    /// Each edge links the closest vertices of its two components. Returns these edges.
+    fn link_components(&mut self, comp: &[u32], n: usize) -> Vec<[u32; 2]> {
         let mut members: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut centre = vec![[0f64; 3]; n];
         for (v, &c) in comp.iter().enumerate() {
@@ -287,12 +329,26 @@ impl CodecMesh {
             c.iter_mut().for_each(|x| *x /= m.len() as f64);
         }
         let d2 = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>();
-        let nearest = |me: &Self, c: usize, to: [f64; 3]| {
-            *members[c].iter()
-                .min_by(|&&a, &&b| {
-                    d2(me.verts[a as usize].pos.map(f64::from), to).total_cmp(&d2(me.verts[b as usize].pos.map(f64::from), to))
-                })
-                .unwrap()
+        let at = |v: u32| self.verts[v as usize].pos.map(f64::from);
+        let nearest = |c: usize, to: [f64; 3]| *members[c].iter().min_by(|&&a, &&b| d2(at(a), to).total_cmp(&d2(at(b), to))).unwrap();
+        let closest = |a: usize, b: usize| {
+            let (ma, mb) = (&members[a], &members[b]);
+            if ma.len() * mb.len() <= 1 << 20 {
+                let pairs = ma.iter().flat_map(|&x| mb.iter().map(move |&y| [x, y]));
+                return pairs.min_by(|p, q| d2(at(p[0]), at(p[1])).total_cmp(&d2(at(q[0]), at(q[1])))).unwrap();
+            }
+            // Large components: alternate projections, which settle on close vertices.
+            let mut x = nearest(a, centre[b]);
+            let mut y = nearest(b, at(x));
+            for _ in 0..8 {
+                let next = nearest(a, at(y));
+                if next == x {
+                    break;
+                }
+                x = next;
+                y = nearest(b, at(x));
+            }
+            [x, y]
         };
         let mut pairs = Vec::with_capacity(n - 1);
         if n <= 4000 {
@@ -327,11 +383,21 @@ impl CodecMesh {
             order.sort_by_cached_key(|&c| key(c));
             pairs.extend(order.windows(2).map(|w| (w[0], w[1])));
         }
-        for (a, b) in pairs {
-            let va = nearest(self, a, centre[b]);
-            let vb = nearest(self, b, self.verts[va as usize].pos.map(f64::from));
-            self.add_edge(va, vb);
+        let links: Vec<[u32; 2]> = pairs.into_iter().map(|(a, b)| closest(a, b)).collect();
+        links.iter().for_each(|l| self.add_edge(l[0], l[1]));
+        links
+    }
+
+    /// Removes an edge that no face uses. Returns false if there is none.
+    pub fn remove_isolated_edge(&mut self, a: u32, b: u32) -> bool {
+        let n = self.verts.len();
+        if a as usize >= n || b as usize >= n || a == b || !self.has_edge(a, b) || self.edge_face_count(a, b) > 0 {
+            return false;
         }
+        self.verts[a as usize].nbrs.retain(|x| *x != b);
+        self.verts[b as usize].nbrs.retain(|x| *x != a);
+        self.num_edges -= 1;
+        true
     }
 
     /// Checks every incidence. Used by the tests after each operation.

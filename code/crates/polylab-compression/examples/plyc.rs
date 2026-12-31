@@ -1,8 +1,12 @@
 //! Command-line codec, used for measurements and by scripts.
 //!
 //! ```text
-//! plyc compress in.obj out.plyc [--bits N] [--metric NAME] [--floor N] [--no-perceptual] [--link]
+//! plyc compress in.obj out.plyc [--bits N] [--metric NAME] [--floor N] [--lossless]
+//!      [--link] [--order thesis|gain|proportional] [--views N]
 //! plyc info in.plyc            size and error of each level of detail
+//! plyc rate in.obj [...]       size, times, and error (1e-4 of the diagonal) at the rates of the
+//!                              thesis (table 4.2), without textures
+//! plyc quality in.plyc         MS-SSIM after 5, 10, 20, 40, 80, 160 and 320 KB
 //! ```
 use polylab_compression::progressive::*;
 use polylab_core::poly_mesh::{parse_mtl_diffuse, PolyMesh};
@@ -39,7 +43,13 @@ fn main() {
             if let Some(b) = opt("--bits") { o.position_bits = b.parse().unwrap() }
             if let Some(b) = opt("--floor") { o.texture_floor = b.parse().unwrap() }
             if let Some(k) = opt("--metric") { o.metric = MetricKind::from_name(k).unwrap() }
-            o.perceptual = !a.iter().any(|x| x == "--no-perceptual");
+            let views = opt("--views").map_or(42, |v| v.parse().unwrap());
+            match opt("--order").map(|s| s.as_str()) {
+                Some("gain") => o.multiplex = Multiplex::Gain { views },
+                Some("proportional") => o.multiplex = Multiplex::Proportional,
+                _ => o.multiplex = Multiplex::Thesis { views },
+            }
+            o.lossless = a.iter().any(|x| x == "--lossless");
             o.link_components = a.iter().any(|x| x == "--link");
             let t = Instant::now();
             let mut stage = (String::new(), Instant::now());
@@ -69,6 +79,55 @@ fn main() {
                     d.mesh().unwrap().num_verts, d.mesh().unwrap().num_faces,
                     err.map_or(String::new(), |e| format!("rms={:.5} max={:.5}", e.rms, e.max)));
             }
+        }
+        Some("rate") => {
+            let m = PolyMesh::from_obj(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
+            let mut o = Options::default();
+            if let Some(k) = opt("--metric") { o.metric = MetricKind::from_name(k).unwrap() }
+            let t = Instant::now();
+            let (data, r) = compress(&m, &[], &o, &mut |_, _| {}).unwrap();
+            let (tc, t) = (t.elapsed(), Instant::now());
+            let mut full = Decoder::new();
+            full.push(&data);
+            while full.step().unwrap().is_some() {}
+            assert!(full.finished());
+            print!("{} v={} waves={} bpv={:.2} comp={tc:.2?} dec={:.2?} |", a[1], r.vertices, r.waves, data.len() as f64 * 8.0 / r.vertices as f64, t.elapsed());
+            let reference = full.render_mesh().unwrap();
+            let mut d = Decoder::new();
+            d.push(&data);
+            let mut last = None;
+            let mut rates = vec![1.0, 2.0, 4.0, 8.0, 12.0, 16.0].into_iter().peekable();
+            while d.step().unwrap().is_some() {
+                let bpv = d.consumed() as f64 * 8.0 / r.vertices as f64;
+                while rates.next_if(|x| *x < bpv).is_some() {
+                    let e: Option<GeometricError> = last.as_ref().and_then(|l| geometric_error(&reference, l));
+                    print!(" {:.1}", e.map_or(f32::NAN, |e| e.rms * 1e4));
+                }
+                last = d.render_mesh();
+            }
+            println!();
+        }
+        Some("quality") => {
+            use perceptual::*;
+            let data = std::fs::read(&a[1]).unwrap();
+            let mut full = Decoder::new();
+            full.push(&data);
+            while full.step().unwrap().is_some() {}
+            let h = full.header().unwrap().clone();
+            let texture_of: Vec<Option<usize>> = h.materials.iter().map(|m| m.1).collect();
+            let lumas = |d: &Decoder| -> Vec<Luma> { (0..h.texture_names.len()).map(|i| Luma::from_rgba(d.texture(i).unwrap().to_rgba(512))).collect() };
+            let reference = full.render_mesh().unwrap();
+            let cams = Cameras::around(&reference, 12);
+            let image = |d: &Decoder| shade(&cams.rasterize(&d.render_mesh().unwrap()), &lumas(d), &texture_of);
+            let refs: Vec<Reference> = image(&full).into_iter().map(Reference::new).collect();
+            let mut out = a[1].clone();
+            for kb in [5, 10, 20, 40, 80, 160, 320] {
+                let mut d = Decoder::new();
+                d.push(&data[..(kb * 1000).min(data.len())]);
+                while d.step().unwrap().is_some() {}
+                out += &format!(" {:.4}", score(&refs, &image(&d)));
+            }
+            println!("{out}");
         }
         _ => println!("usage: plyc compress in.obj out.plyc | plyc info in.plyc"),
     }

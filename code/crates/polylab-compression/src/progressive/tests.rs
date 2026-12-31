@@ -14,7 +14,7 @@ pub fn check_lossless(name: &str, input: &PolyMesh, merge: bool, link: bool, kin
     let (full, _, _) = CodecMesh::build(input, 12, 12, merge, link).unwrap();
     full.validate().unwrap_or_else(|e| panic!("{name}: input: {e}"));
     let has_uv = input.has_uvs();
-    let metric = Metric::new(kind, 0.5, &full, has_uv);
+    let metric = Metric::new(kind, 0.5, &full);
     let mut m = full.clone();
     let waves = decimate(&mut m, &metric, size, &mut |_| {});
     m.validate().unwrap_or_else(|e| panic!("{name}: base: {e}"));
@@ -195,8 +195,8 @@ fn textured_file(opt: &Options) -> (PolyMesh, Vec<u8>) {
 
 #[test]
 fn file_round_trip_with_texture() {
-    for perceptual in [false, true] {
-        let opt = Options { texture_floor: 0, perceptual, ..Default::default() };
+    for multiplex in [Multiplex::Proportional, Multiplex::Thesis { views: 3 }, Multiplex::Gain { views: 3 }] {
+        let opt = Options { texture_floor: 0, multiplex, ..Default::default() };
         let (m, bytes) = textured_file(&opt);
         let (full, q, _) = CodecMesh::build(&m, opt.position_bits, opt.uv_bits, true, false).unwrap();
         // Fed in uneven pieces, as from a network.
@@ -252,9 +252,112 @@ fn tiny_and_empty_meshes() {
     }
 }
 
+/// Everything a mesh holds, with exact coordinates and whatever the order.
+fn exact_content(m: &PolyMesh) -> (Vec<[u32; 3]>, Vec<(u16, Vec<([u32; 3], [u32; 2])>)>, Vec<[[u32; 3]; 2]>) {
+    let bits = |v: f32| (v + 0.0).to_bits();
+    let p = |v: u32| m.positions[v as usize].map(bits);
+    let mut positions: Vec<_> = (0..m.positions.len() as u32).map(p).collect();
+    positions.sort();
+    positions.dedup();
+    let mut faces: Vec<_> = (0..m.num_faces())
+        .map(|f| {
+            let mut c: Vec<_> = m.face(f).map(|c| (p(m.corner_vertices[c]), m.uvs.get(m.corner_uvs[c] as usize).map_or([0; 2], |t| t.map(bits)))).collect();
+            let first = (0..c.len()).min_by_key(|&i| c[i]).unwrap();
+            c.rotate_left(first);
+            (m.face_materials[f], c)
+        })
+        .collect();
+    faces.sort();
+    let mut lines: Vec<_> = m.lines.iter().map(|l| { let mut e = l.map(p); e.sort(); e }).collect();
+    lines.sort();
+    (positions, faces, lines)
+}
+
+#[test]
+fn lossless_files_restore_every_bit() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut noisy = grid(14, 4);
+    noisy.positions.iter_mut().flatten().for_each(|v| *v += rng.gen_range(-0.01..0.01));
+    noisy.uvs.iter_mut().flatten().for_each(|v| *v = -*v * 1.3e-7);
+    // Vertices far closer to each other than the quantization step.
+    let mut dense = grid(14, 5);
+    dense.positions.iter_mut().for_each(|p| *p = p.map(|v| v * 1e-4));
+    dense.positions.push([1.0; 3]);
+    // Few decimals, as in text files.
+    let mut rounded = grid(14, 6);
+    rounded.positions.iter_mut().chain([&mut [0.0; 3]]).flatten().for_each(|v| *v = (*v as f64 * 1e4).round() as f32 / 1e4);
+    for (name, m) in [("noisy", noisy), ("dense", dense), ("rounded", rounded), ("wall-e", asset("wall-e/walle with textures.obj"))] {
+        for link in [false, true] {
+            let o = Options { lossless: true, link_components: link, ..Default::default() };
+            let (bytes, _) = compress(&m, &[], &o, &mut |_, _| {}).unwrap();
+            let mut d = Decoder::new();
+            d.push(&bytes);
+            while d.step().unwrap().is_some() {}
+            assert!(d.finished());
+            let out = d.to_poly_mesh().unwrap();
+            assert!(exact_content(&out) == exact_content(&m), "{name}, link {link}");
+            d.mesh().unwrap().validate().unwrap();
+            d.render_mesh().unwrap();
+        }
+    }
+}
+
+#[test]
+fn linked_components_reduce_to_one_point_and_come_back_separate() {
+    let m = asset("wall-e/walle with textures.obj");
+    let o = Options { link_components: true, ..Default::default() };
+    let (bytes, r) = compress(&m, &[], &o, &mut |_, _| {}).unwrap();
+    assert_eq!(r.preprocess.linked_components, 119);
+    let (full, ..) = CodecMesh::build(&m, 12, 12, true, false).unwrap();
+    let mut d = Decoder::new();
+    d.push(&bytes);
+    d.step().unwrap();
+    assert_eq!(d.mesh().unwrap().num_verts, 1);
+    while d.step().unwrap().is_some() {}
+    assert!(d.finished() && d.mesh().unwrap().canonical() == full.canonical());
+}
+
+#[test]
+fn vertices_can_be_split_one_by_one() {
+    let (_, bytes) = textured_file(&Options::default());
+    let mut whole = Decoder::new();
+    whole.push(&bytes);
+    let mut levels = vec![];
+    while whole.step().unwrap().is_some() {
+        levels.push(whole.mesh().unwrap().canonical());
+    }
+    for n in [1, 7] {
+        let mut d = Decoder::new();
+        d.push(&bytes);
+        let (mut at, mut count) = (0, 0);
+        while let Some(e) = d.expand(n).unwrap() {
+            let v = d.mesh().unwrap().num_verts;
+            assert!(v <= count + n || e == Event::Header);
+            count = v;
+            d.mesh().unwrap().validate().unwrap();
+            if d.wave_progress().is_none() {
+                assert!(d.mesh().unwrap().canonical() == levels[at]);
+                at += 1;
+            } else {
+                // A copy made in the middle of a wave goes on by itself.
+                let mut copy = d.clone();
+                copy.step().unwrap();
+                assert!(copy.mesh().unwrap().canonical() == levels[at]);
+            }
+        }
+        assert_eq!(at, levels.len());
+        assert!(d.finished());
+    }
+}
+
 #[test]
 fn damaged_files_give_errors_not_crashes() {
-    let (_, bytes) = textured_file(&Options::default());
+    for complete in [false, true] {
+        damage(&textured_file(&Options { lossless: complete, link_components: complete, ..Default::default() }).1);
+    }
+}
+
+fn damage(bytes: &[u8]) {
     let run = |b: &[u8]| {
         let mut d = Decoder::new();
         d.push(b);
@@ -263,13 +366,13 @@ fn damaged_files_give_errors_not_crashes() {
         }
         d.finished()
     };
-    assert!(run(&bytes));
+    assert!(run(bytes));
     for n in (0..bytes.len()).step_by(41) {
         assert!(!run(&bytes[..n]), "truncated at {n}");
     }
     let mut rng = StdRng::seed_from_u64(9);
     for _ in 0..if cfg!(debug_assertions) { 300 } else { 3000 } {
-        let mut b = bytes.clone();
+        let mut b = bytes.to_vec();
         for _ in 0..rng.gen_range(1..4) {
             let i = rng.gen_range(0..b.len());
             b[i] = rng.gen();

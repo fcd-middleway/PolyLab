@@ -201,30 +201,43 @@ impl Coder for BinaryEncoder {
     }
 }
 
-pub struct BinaryDecoder<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// Where a decoder stopped in its packet.
+#[derive(Clone, Copy, Debug)]
+pub struct DecoderState {
+    pub pos: usize,
     range: u32,
     code: u32,
 }
 
+pub struct BinaryDecoder<'a> {
+    data: &'a [u8],
+    state: DecoderState,
+}
+
 impl<'a> BinaryDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        let mut d = Self { data, pos: 0, range: u32::MAX, code: 0 };
+        let mut d = Self { data, state: DecoderState { pos: 0, range: u32::MAX, code: 0 } };
         for _ in 0..4 {
-            d.code = d.code << 8 | d.next();
+            d.state.code = d.state.code << 8 | d.next();
         }
         d
     }
+    /// Continues from `state()`, on the same data.
+    pub fn resume(data: &'a [u8], state: DecoderState) -> Self {
+        Self { data, state }
+    }
+    pub fn state(&self) -> DecoderState {
+        self.state
+    }
     #[inline]
     fn next(&mut self) -> u32 {
-        let b = self.data.get(self.pos).copied().unwrap_or(0);
-        self.pos += 1;
+        let b = self.data.get(self.state.pos).copied().unwrap_or(0);
+        self.state.pos += 1;
         b as u32
     }
     /// True once far more bytes were consumed than exist: the packet is corrupt.
     pub fn overrun(&self) -> bool {
-        self.pos > self.data.len() + 64
+        self.state.pos > self.data.len() + 64
     }
 }
 
@@ -232,18 +245,18 @@ impl Coder for BinaryDecoder<'_> {
     const ENCODING: bool = false;
     #[inline]
     fn bit(&mut self, p: &mut Prob, _: bool) -> bool {
-        let bound = (self.range >> 16) * p.p0();
-        let bit = self.code >= bound;
+        let bound = (self.state.range >> 16) * p.p0();
+        let bit = self.state.code >= bound;
         if bit {
-            self.code -= bound;
-            self.range -= bound;
+            self.state.code -= bound;
+            self.state.range -= bound;
         } else {
-            self.range = bound;
+            self.state.range = bound;
         }
         p.update(bit);
-        while self.range < TOP {
-            self.range <<= 8;
-            self.code = self.code << 8 | self.next();
+        while self.state.range < TOP {
+            self.state.range <<= 8;
+            self.state.code = self.state.code << 8 | self.next();
         }
         bit
     }
@@ -251,15 +264,15 @@ impl Coder for BinaryDecoder<'_> {
     fn raw(&mut self, _: u32, n: u32) -> u32 {
         let mut v = 0;
         for _ in 0..n {
-            self.range >>= 1;
-            let bit = self.code >= self.range;
+            self.state.range >>= 1;
+            let bit = self.state.code >= self.state.range;
             if bit {
-                self.code -= self.range;
+                self.state.code -= self.state.range;
             }
             v = v << 1 | bit as u32;
-            while self.range < TOP {
-                self.range <<= 8;
-                self.code = self.code << 8 | self.next();
+            while self.state.range < TOP {
+                self.state.range <<= 8;
+                self.state.code = self.state.code << 8 | self.next();
             }
         }
         v

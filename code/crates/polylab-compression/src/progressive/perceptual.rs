@@ -38,18 +38,21 @@ pub struct Cameras {
 }
 
 impl Cameras {
-    /// Four views from the corners of a tetrahedron, framed on the full mesh.
-    pub fn around(m: &RenderMesh) -> Self {
+    /// `n` directions spread evenly over the sphere (golden spiral), framed on the full mesh.
+    pub fn around(m: &RenderMesh, n: usize) -> Self {
         let (lo, hi) = m.positions.chunks_exact(3).map(Vec3::from_slice)
             .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(p), b.max(p)));
         let centre = if m.positions.is_empty() { Vec3::ZERO } else { (lo + hi) * 0.5 };
         let radius = m.positions.chunks_exact(3).map(|p| Vec3::from_slice(p).distance(centre)).fold(1e-12, f32::max);
-        let views = [[1., 0.8, 1.], [-1., 0.5, -1.], [-1., -0.6, 1.], [1., -0.4, -1.]].map(|d: [f32; 3]| {
-            let z = Vec3::from_array(d).normalize();
-            let x = Vec3::Y.cross(z).normalize();
+        let views: Vec<Mat3> = (0..n).map(|i| {
+            let y = 1.0 - (2 * i + 1) as f32 / n as f32;
+            let (sin, cos) = (i as f32 * 2.399_963_2).sin_cos();
+            let r = (1.0 - y * y).sqrt();
+            let z = Vec3::new(r * cos, y, r * sin);
+            let x = Vec3::Y.cross(z).try_normalize().unwrap_or(Vec3::X);
             Mat3::from_cols(x, z.cross(x), z).transpose()
-        });
-        Self { views: views.to_vec(), centre, scale: SIZE as f32 * 0.49 / radius }
+        }).collect();
+        Self { views, centre, scale: SIZE as f32 * 0.49 / radius }
     }
 
     pub fn rasterize(&self, m: &RenderMesh) -> Vec<ViewBuffer> {
@@ -64,7 +67,8 @@ impl Cameras {
                 Vec3::new(q.x + half, half - q.y, q.z)
             })
             .collect();
-        let light = view.transpose() * Vec3::new(0.4, 0.5, 0.77);
+        // From above and to the left of the viewer.
+        let light = view.transpose() * Vec3::new(-0.4, 0.5, 0.77);
         let shade: Vec<f32> = m.normals.chunks_exact(3).map(|n| 0.25 + 0.75 * Vec3::from_slice(n).dot(light).abs()).collect();
         let mut depth = vec![f32::NEG_INFINITY; SIZE * SIZE];
         let mut pixels = vec![(u16::MAX, 0.0, [0.0; 2]); SIZE * SIZE];

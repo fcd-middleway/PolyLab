@@ -5,6 +5,7 @@
 //! packet = varint(length * 2 + type)  payload      type: 0 = mesh wave, 1 = texture
 //! ```
 
+use super::exact::{code_final, Exact};
 use super::mesh::*;
 use super::metrics::{Metric, MetricKind};
 use super::perceptual::{self, Cameras, Luma, Reference};
@@ -12,9 +13,10 @@ use super::render_mesh::RenderMesh;
 use super::simplify::{decimate, WaveSize};
 use super::texture::{TextureInfo, TextureState};
 use super::wave_codec::*;
-use crate::entropy::binary::{BinaryDecoder, BinaryEncoder};
+use crate::entropy::binary::{BinaryDecoder, BinaryEncoder, DecoderState};
 use polylab_core::PolyMesh;
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 pub const MAGIC: &[u8; 4] = b"PLYC";
 pub const VERSION: u8 = 1;
@@ -31,10 +33,24 @@ pub struct Options {
     pub wave: WaveSize,
     pub merge_vertices: bool,
     pub link_components: bool,
+    /// Restores the original coordinates exactly, not only their quantized values.
+    pub lossless: bool,
     /// Lowest texture priority kept; 0 is lossless.
     pub texture_floor: u8,
-    /// Order the packets by visual gain. Otherwise mesh and texture advance at equal pace.
-    pub perceptual: bool,
+    pub multiplex: Multiplex,
+}
+
+/// How mesh and texture packets are interleaved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Multiplex {
+    /// Section 3.8 of the thesis: at each step, the packet with the largest MS-SSIM score per
+    /// byte, averaged over `views` directions (42 in the thesis).
+    Thesis { views: usize },
+    /// The packets with the largest *gain* in score per byte, looking several texture packets
+    /// ahead. Not in the thesis.
+    Gain { views: usize },
+    /// The same fraction of both at any time, without looking at the result.
+    Proportional,
 }
 
 impl Default for Options {
@@ -47,8 +63,10 @@ impl Default for Options {
             wave: WaveSize::Dynamic(1.0),
             merge_vertices: true,
             link_components: false,
+            lossless: false,
             texture_floor: 4,
-            perceptual: true,
+            // Fewer views than the 42 of the thesis: the order is the same, 4 times faster.
+            multiplex: Multiplex::Thesis { views: 12 },
         }
     }
 }
@@ -233,8 +251,14 @@ pub fn compress(
         return Err("Too many textures (255 at most)".into());
     }
     progress("preprocess", 0.0);
-    let (mut m, q, pre) = CodecMesh::build(input, opt.position_bits, opt.uv_bits, opt.merge_vertices, opt.link_components)?;
-    let (nv, nf, ne) = (m.num_verts, m.num_faces, m.num_edges);
+    let merge = match (opt.merge_vertices, opt.lossless) {
+        (false, _) => Merge::Never,
+        (true, false) => Merge::SamePlace,
+        (true, true) => Merge::SameValue,
+    };
+    let Prepared { mesh: mut m, quantizer: q, report: pre, original, links } =
+        CodecMesh::prepare(input, opt.position_bits, opt.uv_bits, merge, opt.link_components)?;
+    let (nv, nf, ne) = (m.num_verts, m.num_faces, m.num_edges - links.len());
     let extent: [u32; 3] = std::array::from_fn(|k| m.verts.iter().map(|v| v.pos[k]).max().unwrap_or(0) as u32);
     let has_uv = input.has_uvs();
     let shape = Shape { has_uv, num_materials: input.materials.len().max(1) as u32 };
@@ -243,7 +267,7 @@ pub fn compress(
     }
 
     progress("simplify", 0.0);
-    let metric = Metric::new(opt.metric, opt.alpha, &m, has_uv);
+    let metric = Metric::new(opt.metric, opt.alpha, &m);
     let waves = decimate(&mut m, &metric, opt.wave, &mut |f| progress("simplify", f));
 
     // Base mesh, renumbered.
@@ -302,6 +326,12 @@ pub fn compress(
         progress("encode", (k + 1) as f32 / waves.len() as f32);
     }
     debug_assert_eq!(truth.vert_to_source.len(), nv);
+    if opt.lossless || opt.link_components {
+        let mut e = BinaryEncoder::new();
+        code_final(&mut e, &mut replica, &q, has_uv, opt.lossless, Some((&truth, &original, &links)))?;
+        mesh_packets.push(e.finish());
+    }
+    drop((original, links));
 
     let mut infos = Vec::new();
     let mut tex_packets: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -327,7 +357,7 @@ pub fn compress(
 
     // Header.
     let mut h = Writer(vec![]);
-    h.0.push(has_uv as u8 | (opt.link_components as u8) << 1);
+    h.0.push(has_uv as u8 | (opt.link_components as u8) << 1 | (opt.lossless as u8) << 2);
     h.0.push(opt.position_bits as u8);
     h.0.push(opt.uv_bits as u8);
     q.pos_min.iter().for_each(|&v| h.f32(v));
@@ -370,11 +400,12 @@ pub fn compress(
     drop(waves);
 
     let tex_cost: Vec<usize> = tex_order.iter().map(|&(t, k)| tex_packets[t][k].len()).collect();
-    let plan = if tex_order.is_empty() || mesh_packets.is_empty() {
+    let final_packet = if opt.lossless || opt.link_components { mesh_packets.pop() } else { None };
+    let mut plan: Vec<bool> = if tex_order.is_empty() || mesh_packets.is_empty() {
         vec![false; mesh_packets.len()].into_iter().chain(vec![true; tex_order.len()]).collect()
-    } else if opt.perceptual {
+    } else if opt.multiplex != Multiplex::Proportional {
         progress("multiplex", 0.0);
-        multiplex(&replica, &q, &header_mesh.0, shape, &mesh_packets, &tex_packets, &tex_order, &infos, textures, &texture_of, &mut |f| {
+        multiplex(opt.multiplex, &replica, &q, &header_mesh.0, shape, &mesh_packets, &tex_packets, &tex_order, &infos, textures, &texture_of, &mut |f| {
             progress("multiplex", f)
         })?
     } else {
@@ -389,6 +420,11 @@ pub fn compress(
         }
         plan
     };
+    // It changes nothing visible, so it comes last.
+    if let Some(p) = final_packet {
+        mesh_packets.push(p);
+        plan.push(false);
+    }
 
     let (mut i, mut j) = (0, 0);
     for tex in plan {
@@ -414,9 +450,10 @@ pub fn compress(
     Ok((out.0, report))
 }
 
-/// Orders the packets: at each step, sends the one with the best visual gain per byte.
+/// Orders the packets from the quality of the renders they lead to.
 #[allow(clippy::too_many_arguments)]
 fn multiplex(
+    rule: Multiplex,
     full: &CodecMesh,
     q: &Quantizer,
     base: &[u8],
@@ -433,9 +470,13 @@ fn multiplex(
     const TEXTURE_SIZE: u32 = 2 * perceptual::SIZE as u32;
     // A single texture packet may show nothing by itself while the next ones do, so the
     // gain of several packets in a row is considered too.
-    const JUMPS: [usize; 3] = [1, 3, 6];
+    let (jumps, views): (&[usize], usize) = match rule {
+        Multiplex::Gain { views } => (&[1, 3, 6], views),
+        Multiplex::Thesis { views } => (&[1], views),
+        Multiplex::Proportional => unreachable!(),
+    };
     let full_render = RenderMesh::new(full, q);
-    let cameras = Cameras::around(&full_render);
+    let cameras = Cameras::around(&full_render, views.max(1));
     let originals: Vec<Luma> = textures.iter()
         .map(|t| Ok(Luma::from_rgba(shrink(t.width, t.height, &t.rgba, TEXTURE_SIZE))))
         .collect::<Result<_, String>>()?;
@@ -467,19 +508,26 @@ fn multiplex(
     let tex_cost = |j: usize| tex_packets[tex_order[j].0][tex_order[j].1].len() + 4;
     let mut current = value(&views, &now);
     while let Some(nv) = next_views.as_ref().filter(|_| j < tex_order.len()) {
-        while ahead.len() < *JUMPS.last().unwrap() && fetched < tex_order.len() {
+        while ahead.len() < *jumps.last().unwrap() && fetched < tex_order.len() {
             let (t, k) = tex_order[fetched];
             states[t].decode_packet(&tex_packets[t][k])?;
             ahead.push_back((t, luma(&states[t])));
             fetched += 1;
         }
-        // Invisible gains are floored so that the cheaper packet goes first.
-        let ratio = |s: f32, c: usize| (s - current).max(1e-6) / c as f32;
+        let ratio = |s: f32, c: usize| match rule {
+            Multiplex::Thesis { .. } => s / c as f32,
+            // Invisible gains are floored so that the cheaper packet goes first.
+            _ => (s - current).max(1e-6) / c as f32,
+        };
         let with_mesh = value(nv, &now);
         let mesh_ratio = ratio(with_mesh, mesh_packets[i].len() + 2);
         let mut best = (0, mesh_ratio, 0.0);
+        // The second packet is always a texture packet.
+        if j == 0 && matches!(rule, Multiplex::Thesis { .. }) {
+            best.1 = f32::NEG_INFINITY;
+        }
         let reach = ahead.len();
-        for n in JUMPS.into_iter().filter(|&n| n <= reach) {
+        for n in jumps.iter().copied().filter(|&n| n <= reach) {
             // Swap the future textures in, look, and swap them back.
             (0..n).for_each(|k| std::mem::swap(&mut now[ahead[k].0], &mut ahead[k].1));
             let s = value(&views, &now);
@@ -545,11 +593,22 @@ pub enum Event {
     Texture(usize),
 }
 
+impl Header {
+    /// Mesh packets that add vertices. A last one may follow, see [`super::exact`].
+    pub fn waves(&self) -> usize {
+        self.mesh_packets - self.has_final_packet() as usize
+    }
+    fn has_final_packet(&self) -> bool {
+        self.linked || self.lossless
+    }
+}
+
 /// What the header announces.
 #[derive(Clone, Debug)]
 pub struct Header {
     pub has_uv: bool,
     pub linked: bool,
+    pub lossless: bool,
     pub position_bits: u8,
     pub uv_bits: u8,
     pub quantizer: Quantizer,
@@ -564,18 +623,29 @@ pub struct Header {
     pub materials: Vec<(String, Option<usize>)>,
 }
 
+#[derive(Clone)]
 struct Open {
     header: Header,
     mesh: CodecMesh,
     seeds: usize,
     model: Model,
     scratch: WaveScratch,
-    textures: Vec<TextureState>,
+    textures: Vec<Arc<TextureState>>,
     shape: Shape,
+    wave: Option<OpenWave>,
+    exact: Option<Exact>,
 }
 
-/// Decoder fed with bytes as they arrive. Each [`Decoder::step`] applies one packet.
-#[derive(Default)]
+/// A wave whose vertices are being split. Those left are `scratch.splits[next..]`.
+#[derive(Clone)]
+struct OpenWave {
+    next: usize,
+    coder: DecoderState,
+}
+
+/// Decoder fed with bytes as they arrive. Each [`Decoder::step`] applies one packet, and
+/// [`Decoder::expand`] a few vertex splits only.
+#[derive(Clone, Default)]
 pub struct Decoder {
     pending: Vec<u8>,
     start: usize,
@@ -606,7 +676,7 @@ impl Decoder {
         self.open.as_ref().map(|o| &o.mesh)
     }
     pub fn texture(&self, i: usize) -> Option<&TextureState> {
-        self.open.as_ref()?.textures.get(i)
+        self.open.as_ref()?.textures.get(i).map(|t| &**t)
     }
     /// Bytes used by the packets applied so far.
     pub fn consumed(&self) -> usize {
@@ -616,7 +686,15 @@ impl Decoder {
         self.header().is_some_and(|h| h.mesh_packets == self.mesh_done && h.texture_packets == self.texture_done)
     }
     pub fn render_mesh(&self) -> Option<RenderMesh> {
-        self.open.as_ref().map(|o| RenderMesh::new(&o.mesh, &o.header.quantizer))
+        self.open.as_ref().map(|o| match &o.exact {
+            Some(e) => RenderMesh::exact(&o.mesh, e),
+            None => RenderMesh::new(&o.mesh, &o.header.quantizer),
+        })
+    }
+    /// Vertex splits done and total in the current wave, when it is only partly applied.
+    pub fn wave_progress(&self) -> Option<(usize, usize)> {
+        let o = self.open.as_ref()?;
+        o.wave.as_ref().map(|w| (w.next, o.scratch.splits.len()))
     }
 
     /// The current level as an exchangeable polygon mesh.
@@ -628,16 +706,19 @@ impl Decoder {
         let mut index = vec![u32::MAX; o.mesh.verts.len()];
         for (v, vert) in o.mesh.verts.iter().enumerate().filter(|(_, v)| v.alive) {
             index[v] = out.positions.len() as u32;
-            out.positions.push(q.position(vert.pos));
+            out.positions.push(o.exact.as_ref().map_or_else(|| q.position(vert.pos), |e| e.positions[v]));
         }
         let mut uv_index = std::collections::HashMap::new();
+        let mut corner = 0;
         for f in o.mesh.faces.iter().filter(|f| f.alive) {
             let vs: Vec<u32> = f.corners.iter().map(|c| index[c.v as usize]).collect();
             let mut uvs = vec![];
             if o.header.has_uv {
                 for c in &f.corners {
-                    uvs.push(*uv_index.entry(c.uv).or_insert_with(|| {
-                        out.uvs.push(q.uv(c.uv));
+                    let uv = o.exact.as_ref().map_or_else(|| q.uv(c.uv), |e| e.uvs[corner]);
+                    corner += 1;
+                    uvs.push(*uv_index.entry(uv.map(f32::to_bits)).or_insert_with(|| {
+                        out.uvs.push(uv);
                         out.uvs.len() as u32 - 1
                     }));
                 }
@@ -656,15 +737,21 @@ impl Decoder {
 
     /// Applies the next packet, or returns `None` if it has not fully arrived (or at the end).
     pub fn step(&mut self) -> Result<Option<Event>, String> {
+        self.expand(usize::MAX)
+    }
+
+    /// Same, but splits at most `max` vertices (`max > 0`). The next call goes on with the
+    /// same wave; `mesh_done` grows once it is complete.
+    pub fn expand(&mut self, max: usize) -> Result<Option<Event>, String> {
         if self.failed {
             return Err("Decoding stopped after an error in the file".into());
         }
-        let r = self.try_step();
+        let r = self.try_step(max);
         self.failed = r.is_err();
         r
     }
 
-    fn try_step(&mut self) -> Result<Option<Event>, String> {
+    fn try_step(&mut self, max: usize) -> Result<Option<Event>, String> {
         let data = &self.pending[self.start..];
         let Some(o) = &mut self.open else {
             let n = data.len().min(4);
@@ -700,17 +787,41 @@ impl Decoder {
             if self.mesh_done == o.header.mesh_packets {
                 return Err("Corrupt compressed file (unexpected mesh packet)".into());
             }
-            let mut d = BinaryDecoder::new(payload);
-            code_wave(&mut d, &mut o.mesh, &mut o.model, o.shape, o.seeds, None, &mut o.scratch)?;
+            let bad = || "Corrupt compressed file (inconsistent mesh data)".to_string();
+            let mut d = match &o.wave {
+                Some(w) => BinaryDecoder::resume(payload, w.coder),
+                None => BinaryDecoder::new(payload),
+            };
+            if self.mesh_done == o.header.waves() {
+                o.exact = code_final(&mut d, &mut o.mesh, &o.header.quantizer, o.header.has_uv, o.header.lossless, None)?;
+            } else {
+                let start = match &o.wave {
+                    Some(w) => w.next,
+                    None => {
+                        code_tree(&mut d, &o.mesh, &mut o.model, o.seeds, None, &mut o.scratch);
+                        0
+                    }
+                };
+                let end = o.scratch.splits.len().min(start.saturating_add(max));
+                for i in start..end {
+                    code_split(&mut d, &mut o.mesh, &mut o.model, o.shape, o.scratch.splits[i], None)?;
+                }
+                if end < o.scratch.splits.len() {
+                    o.wave = Some(OpenWave { next: end, coder: d.state() });
+                    return Ok(Some(Event::Mesh));
+                }
+                o.wave = None;
+            }
             if d.overrun() || o.mesh.num_verts > o.header.vertices || o.mesh.num_faces > o.header.faces {
-                return Err("Corrupt compressed file (inconsistent mesh data)".into());
+                return Err(bad());
             }
             self.mesh_done += 1;
             Event::Mesh
         } else {
             let (&t, rest) = payload.split_first().ok_or("Corrupt compressed file (empty packet)")?;
             let tex = o.textures.get_mut(t as usize).ok_or("Corrupt compressed file (unknown texture)")?;
-            tex.decode_packet(rest)?;
+            // Shared with the copies of this decoder, if any.
+            Arc::make_mut(tex).decode_packet(rest)?;
             self.texture_done += 1;
             Event::Texture(t as usize)
         };
@@ -749,7 +860,7 @@ fn read_header(data: &[u8]) -> Result<Open, String> {
         if pixels > 1 << 28 {
             return Err(BAD_HEADER.into());
         }
-        textures.push(TextureState::decoder(info)?);
+        textures.push(Arc::new(TextureState::decoder(info)?));
     }
     let nm = r.size()?;
     let mut materials = Vec::new();
@@ -763,9 +874,12 @@ fn read_header(data: &[u8]) -> Result<Open, String> {
     }
     let mesh = read_base(&mut r, nm as u32)?;
     let header = Header {
-        has_uv, linked: flags & 2 != 0, position_bits, uv_bits, quantizer, extent, vertices, faces, edges,
+        has_uv, linked: flags & 2 != 0, lossless: flags & 4 != 0, position_bits, uv_bits, quantizer, extent, vertices, faces, edges,
         mesh_packets, texture_packets, texture_names, materials,
     };
+    if header.has_final_packet() && header.mesh_packets == 0 {
+        return Err(BAD_HEADER.into());
+    }
     Ok(Open {
         seeds: mesh.num_verts,
         mesh,
@@ -773,6 +887,8 @@ fn read_header(data: &[u8]) -> Result<Open, String> {
         scratch: WaveScratch::default(),
         textures,
         shape: Shape { has_uv, num_materials: nm as u32 },
+        wave: None,
+        exact: None,
         header,
     })
 }

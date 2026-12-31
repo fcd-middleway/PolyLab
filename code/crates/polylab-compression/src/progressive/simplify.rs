@@ -54,18 +54,38 @@ impl CodecMesh {
         })
     }
 
-    /// Texture coordinates to merge: the pairs seen by the faces along the edge. A value
-    /// matched twice (the end of a seam) keeps only its first match.
+    /// Figure 3.8 (a): a triangle on the edge lies between two faces that would then cover
+    /// each other. The codec can undo it, but it makes surfaces that no longer look right.
+    pub fn folds_faces(&self, s0: u32, s1: u32) -> bool {
+        self.verts[s0 as usize].faces.iter().map(|&f| &self.faces[f as usize])
+            .filter(|f| f.index_of(s1).is_none() && f.corners.len() == 3)
+            .any(|f| {
+                let i = f.index_of(s0).unwrap();
+                let (u, w) = (f.corners[(i + 1) % 3].v, f.corners[(i + 2) % 3].v);
+                self.verts[s1 as usize].faces.iter().any(|&g| {
+                    let g = &self.faces[g as usize];
+                    g.corners.len() == 3 && g.index_of(u).is_some() && g.index_of(w).is_some()
+                })
+            })
+    }
+
+    /// Texture coordinates to merge (matched corners of the thesis, section 3.4): the pairs
+    /// seen by the faces along the edge. When the region is folded onto itself (figure 3.5),
+    /// one end shows two values for the same value at the other end: none of them is matched.
     pub fn uv_pairs(&self, s0: u32, s1: u32) -> SmallVec<[(Uv, Uv); 2]> {
         let mut pairs: SmallVec<[(Uv, Uv); 2]> = SmallVec::new();
         for &f in &self.verts[s0 as usize].faces {
             let f = &self.faces[f as usize];
             if let (Some(i), Some(j)) = (f.index_of(s0), f.index_of(s1)) {
-                let (a, b) = (f.corners[i].uv, f.corners[j].uv);
-                if !pairs.iter().any(|p| p.0 == a || p.1 == b) {
-                    pairs.push((a, b));
+                let pair = (f.corners[i].uv, f.corners[j].uv);
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
                 }
             }
+        }
+        if pairs.len() > 1 {
+            let all = pairs.clone();
+            pairs.retain(|p| all.iter().filter(|q| q.0 == p.0 || q.1 == p.1).count() == 1);
         }
         pairs
     }
@@ -148,7 +168,8 @@ impl CodecMesh {
 /// How many contractions a wave performs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaveSize {
-    /// Contract while the weight stays under the mean weight of the queue, times this factor.
+    /// Contract while the weight stays under the mean weight of the queue at the start of the
+    /// wave, times this factor (1 in the thesis).
     Dynamic(f32),
     /// Contract everything the independence rule allows.
     Maximal,
@@ -182,7 +203,15 @@ pub fn decimate(
             for k in 0..m.verts[a as usize].nbrs.len() {
                 let b = m.verts[a as usize].nbrs[k];
                 if a < b && (dirty[a as usize] || dirty[b as usize]) {
-                    let w = if m.can_contract(a, b) { metric.weight(m, a, b, &mut scratch) } else { f32::INFINITY };
+                    let w = if !m.can_contract(a, b) {
+                        f32::INFINITY
+                    } else if m.folds_faces(a, b) {
+                        // Forbidden in the thesis. Kept as a last resort, since a closed
+                        // tetrahedron could not be reduced to a point otherwise.
+                        metric.last_resort()
+                    } else {
+                        metric.weight(m, a, b, &mut scratch)
+                    };
                     edges.push((a, b, w));
                 }
             }
@@ -190,23 +219,23 @@ pub fn decimate(
         dirty.fill(false);
         locked.fill(false);
         edges.sort_unstable_by(|x, y| x.2.total_cmp(&y.2).then((x.0, x.1).cmp(&(y.0, y.1))));
-        let finite = edges.partition_point(|e| e.2.is_finite());
-        if finite == 0 {
+        let usable = edges.partition_point(|e| e.2.is_finite());
+        if usable == 0 {
             break;
         }
         let limit = match size {
             WaveSize::Maximal => f32::INFINITY,
             WaveSize::Dynamic(k) => {
-                let mean = edges[..finite].iter().map(|e| e.2 as f64).sum::<f64>() / finite as f64;
+                let mean = edges[..usable].iter().map(|e| e.2 as f64).sum::<f64>() / usable as f64;
                 (mean as f32 * k).max(edges[0].2)
             }
         };
         let mut wave = Vec::new();
-        for &(a, b, w) in &edges[..finite] {
+        for &(a, b, w) in &edges[..usable] {
             if w > limit {
                 break;
             }
-            if locked[a as usize] || locked[b as usize] || !m.can_contract(a, b) {
+            if locked[a as usize] || locked[b as usize] || !m.can_contract(a, b) || (w < metric.last_resort() && m.folds_faces(a, b)) {
                 continue;
             }
             let c = m.contract(a, b);

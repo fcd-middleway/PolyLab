@@ -1,5 +1,6 @@
 //! Conversion of a codec mesh to triangle buffers, for the viewer and for measurements.
 
+use super::exact::Exact;
 use super::mesh::*;
 use glam::{Vec2, Vec3};
 
@@ -66,10 +67,28 @@ pub fn triangulate(p: &[Vec3], out: &mut Vec<[u8; 3]>) {
 
 impl RenderMesh {
     pub fn new(m: &CodecMesh, q: &Quantizer) -> Self {
+        let shape = |v: usize| Vec3::from_array(m.verts[v].pos.map(|x| x as f32));
+        Self::build(m, |v| q.position(m.verts[v].pos), shape, |_, uv| q.uv(uv))
+    }
+
+    /// With the original coordinates.
+    pub fn exact(m: &CodecMesh, e: &Exact) -> Self {
+        let all = || e.positions.iter().map(|p| Vec3::from_array(*p));
+        let lo = all().fold(Vec3::INFINITY, Vec3::min);
+        let size = all().fold(0f32, |s, p| s.max((p - lo).max_element())).max(f32::MIN_POSITIVE);
+        let shape = |v: usize| (Vec3::from_array(e.positions[v]) - lo) / size * 4096.0;
+        Self::build(m, |v| e.positions[v], shape, |corner, _| e.uvs.get(corner).copied().unwrap_or_default())
+    }
+
+    /// `position` is given a vertex, as `shape`, which returns it in a unit that suits normals.
+    /// `texcoord` is given a corner, counted over the live faces, and
+    /// its quantized value.
+    fn build(m: &CodecMesh, position: impl Fn(usize) -> [f32; 3], shape: impl Fn(usize) -> Vec3, texcoord: impl Fn(usize, Uv) -> [f32; 2]) -> Self {
+        let mut corner = 0;
         let mut r = RenderMesh::default();
         let mut normals = vec![Vec3::ZERO; m.verts.len()];
         let mut first = vec![u32::MAX; m.verts.len()];
-        let mut wedges: Vec<(u32, Uv, u32)> = Vec::with_capacity(m.num_verts); // vertex, uv, next
+        let mut wedges: Vec<(u32, [f32; 2], u32)> = Vec::with_capacity(m.num_verts); // vertex, uv, next
         let materials = m.faces.iter().filter(|f| f.alive).map(|f| f.material as usize + 1).max().unwrap_or(0);
         let mut by_material: Vec<Vec<u32>> = vec![Vec::new(); materials];
         let (mut pts, mut tris): (Vec<Vec3>, Vec<[u8; 3]>) = (vec![], vec![]);
@@ -79,15 +98,16 @@ impl RenderMesh {
             tris.clear();
             ids.clear();
             for c in &f.corners {
-                let p = m.verts[c.v as usize].pos;
-                pts.push(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
+                pts.push(shape(c.v as usize));
+                let uv = texcoord(corner, c.uv);
+                corner += 1;
                 let mut w = first[c.v as usize];
-                while w != u32::MAX && wedges[w as usize].1 != c.uv {
+                while w != u32::MAX && wedges[w as usize].1 != uv {
                     w = wedges[w as usize].2;
                 }
                 if w == u32::MAX {
                     w = wedges.len() as u32;
-                    wedges.push((c.v, c.uv, first[c.v as usize]));
+                    wedges.push((c.v, uv, first[c.v as usize]));
                     first[c.v as usize] = w;
                 }
                 ids.push(w);
@@ -107,10 +127,9 @@ impl RenderMesh {
         r.normals.reserve(wedges.len() * 3);
         r.uvs.reserve(wedges.len() * 2);
         for &(v, uv, _) in &wedges {
-            r.positions.extend(q.position(m.verts[v as usize].pos));
+            r.positions.extend(position(v as usize));
             r.normals.extend(normals[v as usize].try_normalize().unwrap_or(Vec3::Y).to_array());
-            let t = q.uv(uv);
-            r.uvs.extend([t[0], 1.0 - t[1]]);
+            r.uvs.extend([uv[0], 1.0 - uv[1]]);
         }
         for (mat, idx) in by_material.into_iter().enumerate().filter(|(_, i)| !i.is_empty()) {
             r.groups.push((mat as u16, r.indices.len() as u32, idx.len() as u32));

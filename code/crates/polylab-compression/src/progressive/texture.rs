@@ -29,6 +29,7 @@ struct Contexts {
 }
 
 /// Coefficients of one image and the state of their bit-plane coding.
+#[derive(Clone)]
 pub struct TextureState {
     pub info: TextureInfo,
     coef: Vec<Vec<i32>>,

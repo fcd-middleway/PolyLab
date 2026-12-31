@@ -85,12 +85,13 @@ impl<'a> Truth<'a> {
 }
 
 /// Reusable buffers.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WaveScratch {
     state: Vec<u8>,
     queued: Vec<bool>,
     queue: Vec<u32>,
-    splits: Vec<u32>,
+    /// Vertices to split, in order.
+    pub splits: Vec<u32>,
 }
 
 fn corrupt<T>() -> Result<T, String> {
@@ -107,6 +108,15 @@ pub fn code_wave<C: Coder>(
     mut truth: Option<&mut Truth>,
     s: &mut WaveScratch,
 ) -> Result<usize, String> {
+    code_tree(c, m, model, seeds, truth.as_deref(), s);
+    for i in 0..s.splits.len() {
+        code_split(c, m, model, shape, s.splits[i], truth.as_deref_mut())?;
+    }
+    Ok(s.splits.len())
+}
+
+/// First part of a wave: walks the spanning trees to find the vertices to split.
+pub fn code_tree<C: Coder>(c: &mut C, m: &CodecMesh, model: &mut Model, seeds: usize, truth: Option<&Truth>, s: &mut WaveScratch) {
     let n = m.verts.len();
     s.state.clear();
     s.state.resize(n, 0); // 0 = unknown, 1 = does not split, 2 = splits
@@ -148,13 +158,6 @@ pub fn code_wave<C: Coder>(
             }
         }
     }
-    let splits = std::mem::take(&mut s.splits);
-    for &v in &splits {
-        code_split(c, m, model, shape, v, truth.as_deref_mut())?;
-    }
-    let count = splits.len();
-    s.splits = splits;
-    Ok(count)
 }
 
 type V3 = [f64; 3];
@@ -342,7 +345,8 @@ fn code_uv<C: Coder>(c: &mut C, model: &mut Model, slot: usize, list: &[Uv], tar
     })
 }
 
-fn code_split<C: Coder>(
+/// Second part, for one vertex: geometry, connectivity, texture.
+pub fn code_split<C: Coder>(
     c: &mut C,
     m: &mut CodecMesh,
     model: &mut Model,

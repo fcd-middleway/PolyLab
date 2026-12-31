@@ -1,17 +1,18 @@
-//! Contraction weights (which edges to contract first).
+//! Contraction weights (which edges to contract first), section 3.5 of the thesis.
 //!
-//! * geometry: local Hausdorff distance between the patch before and after, extended to
-//!   borders and other feature edges, with penalties for flipped faces and dangling edges;
-//! * texture: how far texture coordinates slide over the surface, region by region;
-//! * combined: `alpha * geometry + (1 - alpha) * texture`.
+//! * `p_long(a)`: length of the edge;
+//! * `p_haus(a)` (eq. 3.4): `diag + p_long(a)` for a dangling edge, `2 diag + |area change|` if
+//!   the contraction creates a dangling edge, else the Hausdorff distance between the patch
+//!   before and after;
+//! * `p_text(a)` (eq. 3.5): `p_long(a) / 2 * number of texture region borders displaced`;
+//! * `p_comb(a) = alpha * p_haus(a) + (1 - alpha) * p_text(a)` (eq. 3.6), alpha = 1/2.
 //!
-//! The repository only holds a summary of the thesis (`docs/COMPRESSION/THEORY.md`), which
-//! names these criteria without their formulas. Those below follow its descriptions and
-//! are to be checked against the thesis.
+//! The Hausdorff distance is measured from the vertices that move: the two ends of the edge
+//! to the new patch, and the merged vertex to the old one.
 
 use super::mesh::*;
 use super::simplify::midpoint;
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetricKind {
@@ -37,28 +38,24 @@ impl MetricKind {
 pub struct Metric {
     pub kind: MetricKind,
     pub alpha: f32,
-    /// Converts a texture distance to the unit of positions (0 when there is no texture).
-    pub uv_scale: f32,
+    /// Diagonal of the bounding box.
+    pub diagonal: f32,
+    /// Optional limit of section 3.6: put off contractions that turn a face over.
+    pub avoid_flips: bool,
 }
 
-struct Tri {
-    p: [Vec3; 3],
-    uv: [Vec2; 3],
-}
+type Tri = [Vec3; 3];
 
 #[derive(Default)]
 pub struct MetricScratch {
     old: Vec<Tri>,
     new: Vec<Tri>,
+    flipped: bool,
 }
 
 fn v3(p: Pos) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
 }
-fn v2(t: Uv) -> Vec2 {
-    Vec2::new(t[0] as f32, t[1] as f32)
-}
-
 /// Barycentric coordinates of the point of triangle `t` closest to `p`.
 pub fn closest_barycentric(p: Vec3, t: &[Vec3; 3]) -> [f32; 3] {
     let [a, b, c] = *t;
@@ -105,181 +102,106 @@ pub fn point_triangle_dist2(p: Vec3, t: &[Vec3; 3]) -> f32 {
     (t[0] * b[0] + t[1] * b[1] + t[2] * b[2]).distance_squared(p)
 }
 
-fn point_segment_dist2(p: Vec3, a: Vec3, b: Vec3) -> f32 {
-    let ab = b - a;
-    let l = ab.length_squared();
-    let t = if l > 0.0 { ((p - a).dot(ab) / l).clamp(0.0, 1.0) } else { 0.0 };
-    (a + ab * t).distance_squared(p)
-}
-
 impl Metric {
-    pub fn new(kind: MetricKind, alpha: f32, m: &CodecMesh, has_uv: bool) -> Self {
-        let (mut a3, mut a2) = (0f64, 0f64);
-        if has_uv {
-            for f in m.faces.iter().filter(|f| f.alive) {
-                for i in 1..f.corners.len() - 1 {
-                    let c = [f.corners[0], f.corners[i], f.corners[i + 1]];
-                    let p = c.map(|c| v3(m.verts[c.v as usize].pos));
-                    let t = c.map(|c| v2(c.uv));
-                    a3 += (p[1] - p[0]).cross(p[2] - p[0]).length() as f64;
-                    a2 += (t[1] - t[0]).perp_dot(t[2] - t[0]).abs() as f64;
-                }
-            }
-        }
-        let uv_scale = if a2 > 0.0 { (a3 / a2).sqrt() as f32 } else { 0.0 };
-        Self { kind, alpha, uv_scale }
+    pub fn new(kind: MetricKind, alpha: f32, m: &CodecMesh) -> Self {
+        let (lo, hi) = m.verts.iter().filter(|v| v.alive).map(|v| v3(v.pos))
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(p), b.max(p)));
+        Self { kind, alpha, avoid_flips: true, diagonal: if lo.x <= hi.x { lo.distance(hi) } else { 0.0 } }
+    }
+
+    /// Weight above all others.
+    pub fn last_resort(&self) -> f32 {
+        3.0 * self.diagonal + 1.0
     }
 
     pub fn weight(&self, m: &CodecMesh, a: u32, b: u32, s: &mut MetricScratch) -> f32 {
         let (pa, pb) = (v3(m.verts[a as usize].pos), v3(m.verts[b as usize].pos));
         let len = pa.distance(pb);
-        // A small length term orders the edges of flat areas, whose distortion is nil.
-        let base = 1e-3 * len;
-        let (wg, wt) = match self.kind {
-            MetricKind::EdgeLength => return len,
-            MetricKind::Geometry => (1.0, 0.0),
-            MetricKind::Texture => (0.0, 1.0),
-            MetricKind::Combined => (self.alpha, 1.0 - self.alpha),
-        };
+        let haus = |s: &mut MetricScratch| self.hausdorff(m, a, b, [pa, pb], len, s);
+        let text = || len * 0.5 * m.displaced_borders(a, b) as f32;
+        match self.kind {
+            MetricKind::EdgeLength => len,
+            MetricKind::Geometry => haus(s),
+            MetricKind::Texture => text(),
+            MetricKind::Combined => self.alpha * haus(s) + (1.0 - self.alpha) * text(),
+        }
+    }
+
+    fn hausdorff(&self, m: &CodecMesh, a: u32, b: u32, [pa, pb]: [Vec3; 2], len: f32, s: &mut MetricScratch) -> f32 {
+        if m.edge_face_count(a, b) == 0 {
+            return self.diagonal + len;
+        }
         let mid = v3(midpoint(m.verts[a as usize].pos, m.verts[b as usize].pos));
-        self.patches(m, a, b, mid, s);
-        let wt = if self.uv_scale > 0.0 { wt } else { 0.0 };
-        let g = if wg > 0.0 || wt == 0.0 { self.geometry(m, a, b, [pa, pb, mid], len, s) } else { 0.0 };
-        let t = if wt > 0.0 { self.texture(m, a, b, [pa, pb], s) } else { 0.0 };
-        if wt == 0.0 { base + g } else { base + wg * g + wt * t }
+        patches(m, a, b, mid, s);
+        if m.creates_dangling_edge(a, b) {
+            let area = |t: &[Tri]| t.iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5).sum::<f32>();
+            return 2.0 * self.diagonal + (area(&s.old) - area(&s.new)).abs();
+        }
+        if self.avoid_flips && s.flipped {
+            return 2.0 * self.diagonal + len;
+        }
+        let to = |p: Vec3, tris: &[Tri]| tris.iter().map(|t| point_triangle_dist2(p, t)).fold(f32::INFINITY, f32::min);
+        // A patch may lose all its faces without leaving an edge behind (duplicated faces).
+        let d2 = if s.new.is_empty() { len * len } else { to(pa, &s.new).max(to(pb, &s.new)).max(to(mid, &s.old)) };
+        d2.sqrt()
+    }
+}
+
+/// Triangles around the edge before and after the contraction.
+fn patches(m: &CodecMesh, a: u32, b: u32, mid: Vec3, s: &mut MetricScratch) {
+    s.old.clear();
+    s.new.clear();
+    s.flipped = false;
+    for (from, &f) in m.verts[a as usize].faces.iter().map(|f| (a, f)).chain(m.verts[b as usize].faces.iter().map(|f| (b, f))) {
+        let f = &m.faces[f as usize];
+        if from == b && f.index_of(a).is_some() {
+            continue;
+        }
+        for i in 1..f.corners.len() - 1 {
+            let c = [f.corners[0], f.corners[i], f.corners[i + 1]].map(|c| c.v);
+            let p = c.map(|v| v3(m.verts[v as usize].pos));
+            s.old.push(p);
+            let touched = c.map(|v| v == a || v == b);
+            if touched.iter().filter(|&&t| t).count() < 2 {
+                let q: Tri = std::array::from_fn(|k| if touched[k] { mid } else { p[k] });
+                let normal = |t: &Tri| (t[1] - t[0]).cross(t[2] - t[0]);
+                s.flipped |= normal(&p).dot(normal(&q)) < 0.0;
+                s.new.push(q);
+            }
+        }
+    }
+}
+
+impl CodecMesh {
+    /// Whether some edge around `ab` loses its last face when `ab` is contracted.
+    fn creates_dangling_edge(&self, a: u32, b: u32) -> bool {
+        let faces = &self.verts[a as usize].faces;
+        faces.iter().map(|&f| &self.faces[f as usize]).filter(|f| f.corners.len() == 3 && f.index_of(b).is_some()).any(|f| {
+            let w = f.corners[3 - f.index_of(a).unwrap() - f.index_of(b).unwrap()].v;
+            // Each triangle `a b w` takes one use from both edges.
+            let gone = faces.iter().filter(|&&g| {
+                let g = &self.faces[g as usize];
+                g.corners.len() == 3 && g.index_of(b).is_some() && g.index_of(w).is_some()
+            });
+            self.edge_face_count(a, w) + self.edge_face_count(b, w) == 2 * gone.count()
+        })
     }
 
-    /// Triangles around the edge before and after the contraction.
-    fn patches(&self, m: &CodecMesh, a: u32, b: u32, mid: Vec3, s: &mut MetricScratch) {
-        s.old.clear();
-        s.new.clear();
-        let pairs = m.uv_pairs(a, b);
-        let merged = |c: Corner| {
-            let pair = if c.v == a {
-                pairs.iter().find(|p| p.0 == c.uv)
-            } else {
-                pairs.iter().find(|p| p.1 == c.uv)
-            };
-            pair.map_or(c.uv, |p| midpoint(p.0, p.1))
-        };
-        for (from, &f) in m.verts[a as usize].faces.iter().map(|f| (a, f)).chain(m.verts[b as usize].faces.iter().map(|f| (b, f))) {
-            let f = &m.faces[f as usize];
-            if from == b && f.index_of(a).is_some() {
-                continue;
-            }
-            for i in 1..f.corners.len() - 1 {
-                let c = [f.corners[0], f.corners[i], f.corners[i + 1]];
-                let p = c.map(|c| v3(m.verts[c.v as usize].pos));
-                s.old.push(Tri { p, uv: c.map(|c| v2(c.uv)) });
-                let touched = c.map(|c| c.v == a || c.v == b);
-                if touched.iter().filter(|&&t| t).count() < 2 {
-                    s.new.push(Tri {
-                        p: std::array::from_fn(|k| if touched[k] { mid } else { p[k] }),
-                        uv: std::array::from_fn(|k| v2(if touched[k] { merged(c[k]) } else { c[k].uv })),
-                    });
-                }
-            }
-        }
-    }
-
-    fn geometry(&self, m: &CodecMesh, a: u32, b: u32, [pa, pb, mid]: [Vec3; 3], len: f32, s: &MetricScratch) -> f32 {
-        let to = |p: Vec3, tris: &[Tri]| tris.iter().map(|t| point_triangle_dist2(p, &t.p)).fold(f32::INFINITY, f32::min);
-        let mut h2 = 0f32;
-        if s.new.is_empty() {
-            h2 = len * len * 0.25;
-        } else {
-            h2 = h2.max(to(pa, &s.new)).max(to(pb, &s.new)).max(to(mid, &s.old));
-        }
-
-        // Borders, complex and isolated edges are lines of the shape: they must stay in place.
-        let mut penalty = 0.0;
-        let (mut line_a, mut line_b) = (f32::INFINITY, f32::INFINITY);
-        let (mut has_a, mut has_b) = (false, false);
-        let (va, vb) = (&m.verts[a as usize], &m.verts[b as usize]);
-        let on_edge = m.edge_face_count(a, b);
-        if on_edge != 2 {
-            has_a = true;
-            has_b = true;
-        }
-        for (first, v, x) in [(true, va, a), (false, vb, b)] {
-            for &w in v.nbrs.iter().filter(|&&w| w != a && w != b) {
-                let n = m.edge_face_count(x, w);
-                let shared = if first { vb.nbrs.contains(&w) } else { va.nbrs.contains(&w) };
-                if n != 2 {
-                    if first { has_a = true } else { has_b = true }
-                    let q = v3(m.verts[w as usize].pos);
-                    line_a = line_a.min(point_segment_dist2(pa, mid, q));
-                    line_b = line_b.min(point_segment_dist2(pb, mid, q));
-                }
-                if first && shared && n > 0 {
-                    // Each vanishing triangle takes one use from both edges.
-                    let gone = va.faces.iter()
-                        .filter(|&&f| {
-                            let f = &m.faces[f as usize];
-                            f.corners.len() == 3 && f.index_of(b).is_some() && f.index_of(w).is_some()
-                        })
-                        .count();
-                    if n + m.edge_face_count(b, w) == 2 * gone {
-                        penalty += len;
-                    }
-                }
-            }
-        }
-        let whole = len * len * 0.25;
-        if has_a {
-            h2 = h2.max(line_a.min(whole));
-        }
-        if has_b {
-            h2 = h2.max(line_b.min(whole));
-        }
-
-        // A face that turns over folds the surface.
-        let mut k = 0;
-        for t in &s.old {
-            if t.p.iter().filter(|&&p| p == pa || p == pb).count() >= 2 {
-                continue;
-            }
-            let Some(n) = s.new.get(k) else { break };
-            k += 1;
-            let normal = |p: &[Vec3; 3]| (p[1] - p[0]).cross(p[2] - p[0]);
-            if normal(&t.p).dot(normal(&n.p)) < 0.0 {
-                penalty += len;
-                break;
-            }
-        }
-        h2.sqrt() + penalty
-    }
-
-    /// For each texture coordinate of the two end points, compares it with what the new
-    /// patch shows at the same place on the surface, within the same texture region.
-    fn texture(&self, m: &CodecMesh, a: u32, b: u32, [pa, pb]: [Vec3; 2], s: &MetricScratch) -> f32 {
-        let pairs = m.uv_pairs(a, b);
-        let mut worst = 0f32;
-        for (v, p, first) in [(a, pa, true), (b, pb, false)] {
+    /// Texture regions, seen at either end of the edge, whose texture stays in place while
+    /// the vertex moves: their border slides over the surface.
+    fn displaced_borders(&self, a: u32, b: u32) -> usize {
+        let pairs = self.uv_pairs(a, b);
+        let count = |v: u32, first: bool| {
             let mut seen: smallvec::SmallVec<[Uv; 4]> = Default::default();
-            for &f in &m.verts[v as usize].faces {
-                let f = &m.faces[f as usize];
+            for &f in &self.verts[v as usize].faces {
+                let f = &self.faces[f as usize];
                 let uv = f.corners[f.index_of(v).unwrap()].uv;
-                if seen.contains(&uv) {
-                    continue;
+                if !seen.contains(&uv) && !pairs.iter().any(|p| if first { p.0 == uv } else { p.1 == uv }) {
+                    seen.push(uv);
                 }
-                seen.push(uv);
-                let pair = pairs.iter().find(|q| if first { q.0 == uv } else { q.1 == uv });
-                let after = v2(pair.map_or(uv, |q| midpoint(q.0, q.1)));
-                let mut best = (f32::INFINITY, 0f32);
-                for t in s.new.iter().filter(|t| t.uv.contains(&after)) {
-                    let w = closest_barycentric(p, &t.p);
-                    let d = (t.p[0] * w[0] + t.p[1] * w[1] + t.p[2] * w[2]).distance_squared(p);
-                    if d < best.0 {
-                        best = (d, (t.uv[0] * w[0] + t.uv[1] * w[1] + t.uv[2] * w[2]).distance(v2(uv)));
-                    }
-                }
-                let slide = if best.0.is_finite() { best.1 * self.uv_scale } else { 0.0 };
-                // The region also has to cover the place it covered before.
-                let gap = if best.0.is_finite() { best.0.sqrt() } else { pa.distance(pb) * 0.5 };
-                worst = worst.max(slide).max(gap);
             }
-        }
-        worst
+            seen.len()
+        };
+        count(a, true) + count(b, false)
     }
 }
